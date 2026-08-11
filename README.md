@@ -296,12 +296,14 @@ flowchart TD
 
 ### 錯誤回報內容
 
-程式對重大錯誤會產生類似 `ERR-YYYYMMDD-HHMMSS-ABC123` 的錯誤代碼；更新器使用 `UPD-…` 前綴。錯誤摘要會出現在主控台或 GUI 訊息中。程式會透過公開的 `https://webhook.ymin.io/discord` 中繼端點嘗試通知 Discord，遠端只回傳精簡摘要：
+程式對重大錯誤會產生類似 `ERR-YYYYMMDD-HHMMSS-ABC123` 的錯誤代碼；更新器使用 `UPD-…` 前綴。錯誤摘要會出現在主控台或 GUI 訊息中。程式會透過公開的 `https://webhook.ymin.io/discord` 中繼端點通知 Discord；中繼端點會透明轉送原本的 Discord 請求格式：
 
 - 錯誤代碼、錯誤類型、作業名稱與程式／Windows 版本；
-- yt-dlp exit code 與簡短錯誤訊息（若有）。
+- 發生問題的網址與影片標題（若程式已取得）；
+- yt-dlp 完整輸出或 Python traceback，作為附加診斷文字檔；
+- 若診斷內容超過 8 MiB，僅保留最後一段內容並標記截斷。
 
-程式刻意不蒐集 Windows 使用者帳號或電腦名稱；網址、影片標題、yt-dlp 日誌與 traceback 只寫入本機日誌，不會由此回報端點上傳。Discord Webhook Secret 只應保存在 Worker 端，請勿公開或提交到原始碼。
+程式刻意不蒐集 Windows 使用者帳號或電腦名稱；但**網址、影片標題、yt-dlp 日誌與 traceback 仍可能含有您不想外傳的資訊**。Discord Webhook Secret 只應保存在 Worker 端，請勿公開或提交到原始碼。
 
 ### 常見問題
 

@@ -11,6 +11,7 @@ import platform
 import ctypes
 import hashlib
 import logging
+import io
 import time
 import tempfile
 from datetime import datetime, timezone
@@ -411,6 +412,9 @@ class ErrorContext:
     extra: Dict[str, str] = field(default_factory=dict)
 
 class Logger:
+    DISCORD_CONTENT_LIMIT = 1900
+    MAX_DIAGNOSTIC_BYTES = 8 * 1024 * 1024
+
     @staticmethod
     def setup():
         log_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
@@ -444,22 +448,38 @@ class Logger:
         return f"ERR-{timestamp}-{uuid4().hex[:6].upper()}"
 
     @staticmethod
-    def _remote_message(value: str, limit: int = 4000) -> str:
-        """Bound the remote summary while keeping the complete local log."""
-        message = str(value).strip()
-        if len(message) <= limit:
-            return message
-        suffix = "\n...[truncated]"
-        return message[:limit - len(suffix)] + suffix
+    def _truncate_for_discord(value: str) -> str:
+        if len(value) <= Logger.DISCORD_CONTENT_LIMIT:
+            return value
+        suffix = "\n…訊息過長，完整內容請見附加的診斷檔。"
+        return value[:Logger.DISCORD_CONTENT_LIMIT - len(suffix)] + suffix
 
     @staticmethod
-    def _send_discord_report(payload: dict):
-        """Send a bounded summary to the server-side Discord relay."""
-        response = requests.post(
-            Config.DISCORD_REPORT_ENDPOINT,
-            json=payload,
-            timeout=10,
+    def _diagnostic_attachment(log_content: str) -> io.BytesIO:
+        """Keep an upload within the original Discord attachment limit."""
+        content_bytes = log_content.encode("utf-8")
+        if len(content_bytes) <= Logger.MAX_DIAGNOSTIC_BYTES:
+            return io.BytesIO(content_bytes)
+        marker = (
+            b"[Diagnostic output exceeded 8 MiB; the beginning was omitted. "
+            b"The remainder below is the most recent output.]\n\n"
         )
+        return io.BytesIO(marker + content_bytes[-(Logger.MAX_DIAGNOSTIC_BYTES - len(marker)):])
+
+    @staticmethod
+    def _send_discord_report(payload: dict, log_content: Optional[str], log_label: Optional[str]):
+        """Forward the original Discord JSON or multipart request through the relay."""
+        if log_content:
+            log_filename = f"{log_label.replace(' ', '_').lower()}.txt"
+            log_stream = Logger._diagnostic_attachment(log_content)
+            response = requests.post(
+                Config.DISCORD_REPORT_ENDPOINT,
+                data={"payload_json": json.dumps(payload)},
+                files={"file": (log_filename, log_stream, "text/plain")},
+                timeout=10,
+            )
+        else:
+            response = requests.post(Config.DISCORD_REPORT_ENDPOINT, json=payload, timeout=10)
         response.raise_for_status()
 
     @staticmethod
@@ -518,17 +538,16 @@ class Logger:
 
         if should_report_discord and Config.DISCORD_REPORT_ENDPOINT:
             try:
-                Logger._send_discord_report({
-                    "app": "YTDL",
-                    "event": "Error Report",
-                    "error_id": error_id,
-                    "version": __version__,
-                    "operation": ctx.operation,
-                    "error_type": error_type,
-                    "message": Logger._remote_message(message),
-                    "os": f"{platform.system()} {platform.release()}",
-                    "exit_code": ctx.extra.get("Exit code", ""),
-                })
+                final_report = (
+                    f"🚨 **YTDL Error Report** `{error_id}`\n"
+                    f"**Type:** `{error_type}`\n"
+                    f"**Environment:** {computer_info}\n"
+                    f"**Error:**\n```\n{message}\n```\n"
+                    f"{context_message}"
+                )
+                Logger._send_discord_report(
+                    {"content": Logger._truncate_for_discord(final_report)}, log_content, log_label
+                )
             except Exception as e:
                 logging.critical("[%s] Failed to send error report to Discord relay: %s", error_id, e)
 

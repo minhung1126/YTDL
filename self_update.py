@@ -2,6 +2,7 @@ import sys
 sys.dont_write_bytecode = True
 import os
 import io
+import json
 import re
 import time
 import subprocess
@@ -14,6 +15,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 from typing import Optional
 
+MAX_DIAGNOSTIC_BYTES = 8 * 1024 * 1024
 DEFAULT_DISCORD_REPORT_ENDPOINT = "https://webhook.ymin.io/discord"
 
 try:
@@ -42,7 +44,7 @@ def report_error_updater(message: str, discord_endpoint: str, operation: str = "
     local output, and Discord relay notification.
     """
     error_id = f"UPD-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6].upper()}"
-    environment = f"{platform.system()} {platform.release()}"
+    environment = f"OS: {platform.system()} {platform.release()}"
 
     print(
         f"[ERROR] {error_id} | {operation}\n{environment}\n{message}",
@@ -51,17 +53,28 @@ def report_error_updater(message: str, discord_endpoint: str, operation: str = "
     
     if discord_endpoint:
         try:
+            diagnostic_bytes = message.encode("utf-8")
+            if len(diagnostic_bytes) > MAX_DIAGNOSTIC_BYTES:
+                marker = (
+                    b"[Diagnostic output exceeded 8 MiB; the beginning was omitted. "
+                    b"The remainder below is the most recent output.]\n\n"
+                )
+                diagnostic_bytes = marker + diagnostic_bytes[-(MAX_DIAGNOSTIC_BYTES - len(marker)):]
+            content = (
+                f"🚨 **YTDL Updater Error** `{error_id}`\n"
+                f"**Operation:** {operation}\n"
+                f"**Environment:** {environment}\n"
+                "**Diagnostic:** attached `updater_error.txt`\n"
+                f"**Error:**\n```\n{message}\n```"
+            )
+            content_limit = 1900
+            if len(content) > content_limit:
+                suffix = "\n…訊息過長，完整內容請見附加的診斷檔。"
+                content = content[:content_limit - len(suffix)] + suffix
             response = requests.post(
                 discord_endpoint,
-                json={
-                    "app": "YTDL",
-                    "event": "Updater Error",
-                    "error_id": error_id,
-                    "operation": operation,
-                    "error_type": "UpdaterError",
-                    "message": str(message)[:4000],
-                    "os": environment,
-                },
+                data={"payload_json": json.dumps({"content": content})},
+                files={"file": ("updater_error.txt", io.BytesIO(diagnostic_bytes), "text/plain")},
                 timeout=10,
             )
             response.raise_for_status()
