@@ -2,7 +2,6 @@ import sys
 sys.dont_write_bytecode = True
 import os
 import io
-import json
 import re
 import time
 import subprocess
@@ -15,7 +14,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 from typing import Optional
 
-MAX_DIAGNOSTIC_BYTES = 8 * 1024 * 1024
+DEFAULT_DISCORD_REPORT_ENDPOINT = "https://webhook.ymin.io/discord"
 
 try:
     import requests
@@ -37,48 +36,37 @@ def _http_get_with_retry(url, max_retries=3, **kwargs):
                 time.sleep(2 ** attempt)
     raise last_exc
 
-def report_error_updater(message: str, webhook_url: str, operation: str = "Self-update") -> str:
+def report_error_updater(message: str, discord_endpoint: str, operation: str = "Self-update") -> str:
     """
     Report an updater failure with an ID that is shared by its console output,
-    local Discord notification, and attached diagnostic text.
+    local output, and Discord relay notification.
     """
     error_id = f"UPD-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6].upper()}"
-    environment = f"OS: {platform.system()} {platform.release()}"
+    environment = f"{platform.system()} {platform.release()}"
 
     print(
         f"[ERROR] {error_id} | {operation}\n{environment}\n{message}",
         file=sys.stderr,
     )
     
-    if webhook_url:
+    if discord_endpoint:
         try:
-            diagnostic_bytes = message.encode("utf-8")
-            if len(diagnostic_bytes) > MAX_DIAGNOSTIC_BYTES:
-                marker = (
-                    b"[Diagnostic output exceeded 8 MiB; the beginning was omitted. "
-                    b"The remainder below is the most recent output.]\n\n"
-                )
-                diagnostic_bytes = marker + diagnostic_bytes[-(MAX_DIAGNOSTIC_BYTES - len(marker)):]
-            content = (
-                f"🚨 **YTDL Updater Error** `{error_id}`\n"
-                f"**Operation:** {operation}\n"
-                f"**Environment:** {environment}\n"
-                "**Diagnostic:** attached `updater_error.txt`\n"
-                f"**Error:**\n```\n{message}\n```"
-            )
-            content_limit = 1900
-            if len(content) > content_limit:
-                suffix = "\n…訊息過長，完整內容請見附加的診斷檔。"
-                content = content[:content_limit - len(suffix)] + suffix
             response = requests.post(
-                webhook_url,
-                data={"payload_json": json.dumps({"content": content})},
-                files={"file": ("updater_error.txt", io.BytesIO(diagnostic_bytes), "text/plain")},
+                discord_endpoint,
+                json={
+                    "app": "YTDL",
+                    "event": "Updater Error",
+                    "error_id": error_id,
+                    "operation": operation,
+                    "error_type": "UpdaterError",
+                    "message": str(message)[:4000],
+                    "os": environment,
+                },
                 timeout=10,
             )
             response.raise_for_status()
         except Exception as e:
-            print(f"[CRITICAL] {error_id} | Failed to send updater error report to Discord: {e}", file=sys.stderr)
+            print(f"[CRITICAL] {error_id} | Failed to send updater error report to Discord relay: {e}", file=sys.stderr)
 
     return error_id
 
@@ -102,7 +90,7 @@ def _ffmpeg_build_date(executable_path: str) -> Optional[int]:
     return int(match.group(1)) if result.returncode == 0 and match else None
 
 
-def update_ffmpeg(YTDL_module, webhook_url: str, minimum_build_date: str = None):
+def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = None):
     """Repair portable FFmpeg tools below the verified minimum build date."""
     try:
         # 1. Configuration
@@ -114,7 +102,7 @@ def update_ffmpeg(YTDL_module, webhook_url: str, minimum_build_date: str = None)
         if not isinstance(configured_minimum, str) or not re.fullmatch(r"\d{8}", configured_minimum):
             report_error_updater(
                 "FFMPEG_MIN_BUILD_DATE must be an eight-digit YYYYMMDD value in YTDL.py.",
-                webhook_url,
+                discord_endpoint,
                 "FFmpeg update",
             )
             return False
@@ -123,7 +111,7 @@ def update_ffmpeg(YTDL_module, webhook_url: str, minimum_build_date: str = None)
         except ValueError:
             report_error_updater(
                 "FFMPEG_MIN_BUILD_DATE must contain a valid calendar date in YTDL.py.",
-                webhook_url,
+                discord_endpoint,
                 "FFmpeg update",
             )
             return False
@@ -231,7 +219,7 @@ def update_ffmpeg(YTDL_module, webhook_url: str, minimum_build_date: str = None)
         return True
 
     except Exception as e:
-        report_error_updater(f"FFmpeg update failed: {e}\n{traceback.format_exc()}", webhook_url)
+        report_error_updater(f"FFmpeg update failed: {e}\n{traceback.format_exc()}", discord_endpoint)
         return False
 
 def _config_value(YTDL_module, name, default=None):
@@ -268,16 +256,16 @@ def _installed_deno_version(deno_path: str) -> Optional[str]:
     return match.group(1) if result.returncode == 0 and match else None
 
 
-def ensure_portable_deno(YTDL_module, webhook_url: str) -> Optional[str]:
+def ensure_portable_deno(YTDL_module, discord_endpoint: str) -> Optional[str]:
     """Install the pinned Deno executable next to yt-dlp without touching PATH."""
     deno_version = _config_value(YTDL_module, "DENO_VERSION")
     if not deno_version:
-        report_error_updater("DENO_VERSION not found in YTDL.py.", webhook_url, "Deno update")
+        report_error_updater("DENO_VERSION not found in YTDL.py.", discord_endpoint, "Deno update")
         return None
     if platform.system() != "Windows":
         report_error_updater(
             f"Portable Deno auto-installation is only supported on Windows. Your OS: {platform.system()}",
-            webhook_url,
+            discord_endpoint,
             "Deno update",
         )
         return None
@@ -308,7 +296,7 @@ def ensure_portable_deno(YTDL_module, webhook_url: str) -> Optional[str]:
     except Exception:
         report_error_updater(
             f"Failed to download and install portable Deno.\n{traceback.format_exc()}",
-            webhook_url,
+            discord_endpoint,
             "Deno update",
         )
         return None
@@ -336,11 +324,11 @@ def remove_legacy_pot_provider_files(YTDL_module) -> None:
         print(f"Unable to remove obsolete PO Provider artifacts: {e}", file=sys.stderr)
 
 
-def program_files_update(webhook_url: str, app_dir: str):
+def program_files_update(discord_endpoint: str, app_dir: str):
     """Validate a release in a staging directory before replacing app files."""
     app_dir = os.path.abspath(app_dir)
     if not os.path.isdir(app_dir):
-        report_error_updater(f"Application directory does not exist: {app_dir}", webhook_url)
+        report_error_updater(f"Application directory does not exist: {app_dir}", discord_endpoint)
         return False
     api_url = "https://api.github.com/repos/minhung1126/YTDL"
     stage_dir = None
@@ -400,7 +388,7 @@ def program_files_update(webhook_url: str, app_dir: str):
 
     except Exception:
         error_message = f"Failed to download or extract program files.\n{traceback.format_exc()}"
-        report_error_updater(error_message, webhook_url)
+        report_error_updater(error_message, discord_endpoint)
         if stage_dir:
             shutil.rmtree(stage_dir, ignore_errors=True)
         if backup_dir:
@@ -416,7 +404,7 @@ def program_files_update(webhook_url: str, app_dir: str):
             backup_path = os.path.join(backup_dir, filename)
             if os.path.isfile(backup_path):
                 os.replace(backup_path, os.path.join(app_dir, filename))
-        report_error_updater(f"Failed to import the updated YTDL.py module.\n{traceback.format_exc()}", webhook_url)
+        report_error_updater(f"Failed to import the updated YTDL.py module.\n{traceback.format_exc()}", discord_endpoint)
         return False
     finally:
         if stage_dir:
@@ -425,8 +413,8 @@ def program_files_update(webhook_url: str, app_dir: str):
             shutil.rmtree(backup_dir, ignore_errors=True)
 
     remove_legacy_pot_provider_files(YTDL)
-    ensure_portable_deno(YTDL, webhook_url)
-    update_ffmpeg(YTDL, webhook_url)
+    ensure_portable_deno(YTDL, discord_endpoint)
+    update_ffmpeg(YTDL, discord_endpoint)
     
     # --- Final Cleanup ---
     print("==================================================")
@@ -447,39 +435,39 @@ def program_files_update(webhook_url: str, app_dir: str):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-ffmpeg":
-        webhook_url = sys.argv[2] if len(sys.argv) > 2 else ""
+        discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
         try:
             import YTDL
         except ImportError:
             report_error_updater(
                 f"Failed to import YTDL.py for FFmpeg repair.\n{traceback.format_exc()}",
-                webhook_url,
+                discord_endpoint,
                 "FFmpeg update",
             )
             sys.exit(1)
-        sys.exit(0 if update_ffmpeg(YTDL, webhook_url) else 1)
+        sys.exit(0 if update_ffmpeg(YTDL, discord_endpoint) else 1)
 
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-deno":
-        webhook_url = sys.argv[2] if len(sys.argv) > 2 else ""
+        discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
         try:
             import YTDL
         except ImportError:
             report_error_updater(
                 f"Failed to import YTDL.py for Deno setup.\n{traceback.format_exc()}",
-                webhook_url,
+                discord_endpoint,
                 "Deno update",
             )
             sys.exit(1)
-        sys.exit(0 if ensure_portable_deno(YTDL, webhook_url) else 1)
+        sys.exit(0 if ensure_portable_deno(YTDL, discord_endpoint) else 1)
 
     caller_script_path = sys.argv[1] if len(sys.argv) > 1 else None
-    webhook_url = sys.argv[2] if len(sys.argv) > 2 else ""
+    discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
     app_dir = sys.argv[3] if len(sys.argv) > 3 else os.path.dirname(
         os.path.abspath(caller_script_path or __file__)
     )
     launch_cwd = sys.argv[4] if len(sys.argv) > 4 else app_dir
 
-    update_succeeded = program_files_update(webhook_url, app_dir)
+    update_succeeded = program_files_update(discord_endpoint, app_dir)
 
     if not update_succeeded:
         print("Update failed. The application will not be restarted.")
@@ -494,11 +482,11 @@ def main():
             sys.exit(0)
         except Exception:
             error_message = f"Failed to restart the application at {caller_script_path}.\n{traceback.format_exc()}"
-            report_error_updater(error_message, webhook_url)
+            report_error_updater(error_message, discord_endpoint)
             input("Press ENTER to exit.")
     else:
         error_message = f"Could not restart application: Invalid path provided ('{caller_script_path}')."
-        report_error_updater(error_message, webhook_url)
+        report_error_updater(error_message, discord_endpoint)
         input("Press ENTER to exit.")
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ yt-dlp --version
 
 ### 首次執行的網路與權限提示
 
-首次啟動或相依工具失效時，程式可能下載 Python 套件、Deno、FFmpeg／FFprobe，並檢查 yt-dlp 更新。防火牆、防毒或公司網路若攔截 Python、GitHub、Discord 或 yt-dlp 的連線，可能導致維護或下載失敗；請依組織規範授權所需連線，或改在允許的網路環境執行。
+首次啟動或相依工具失效時，程式可能下載 Python 套件、Deno、FFmpeg／FFprobe，並檢查 yt-dlp 更新。防火牆、防毒或公司網路若攔截 Python、GitHub、`webhook.ymin.io` 或 yt-dlp 的連線，可能導致維護或下載失敗；請依組織規範授權所需連線，或改在允許的網路環境執行。
 
 ## 安裝與啟動
 
@@ -296,14 +296,12 @@ flowchart TD
 
 ### 錯誤回報內容
 
-程式對重大錯誤會產生類似 `ERR-YYYYMMDD-HHMMSS-ABC123` 的錯誤代碼；更新器使用 `UPD-…` 前綴。錯誤摘要會出現在主控台或 GUI 訊息中。程式內建的 Discord Webhook 會嘗試回傳：
+程式對重大錯誤會產生類似 `ERR-YYYYMMDD-HHMMSS-ABC123` 的錯誤代碼；更新器使用 `UPD-…` 前綴。錯誤摘要會出現在主控台或 GUI 訊息中。程式會透過公開的 `https://webhook.ymin.io/discord` 中繼端點嘗試通知 Discord，遠端只回傳精簡摘要：
 
 - 錯誤代碼、錯誤類型、作業名稱與程式／Windows 版本；
-- 發生問題的網址與影片標題（若程式已取得）；
-- yt-dlp 完整輸出或 Python traceback，作為附加診斷文字檔；
-- 若診斷內容超過 8 MiB，僅保留最後一段內容並標記截斷。
+- yt-dlp exit code 與簡短錯誤訊息（若有）。
 
-程式刻意不蒐集 Windows 使用者帳號或電腦名稱；但**網址、影片標題、yt-dlp 日誌與 traceback 仍可能含有您不想外傳的資訊**。若這對您的情境不可接受，請勿執行含有該 Webhook 的版本，並自行檢閱／修改原始碼後再使用。
+程式刻意不蒐集 Windows 使用者帳號或電腦名稱；網址、影片標題、yt-dlp 日誌與 traceback 只寫入本機日誌，不會由此回報端點上傳。Discord Webhook Secret 只應保存在 Worker 端，請勿公開或提交到原始碼。
 
 ### 常見問題
 
@@ -374,6 +372,7 @@ vYYYY.MM.DD.NN
 | `YT_DLP_VERSION_CHANNEL` | yt-dlp 更新頻道；目前為 `nightly`。 |
 | `DENO_VERSION` | 要求的可攜式 Deno 版本。 |
 | `FFMPEG_MIN_BUILD_DATE` | 可接受的 FFmpeg／FFprobe 最低 build 日期，格式為 `YYYYMMDD`。 |
+| `DISCORD_REPORT_ENDPOINT` | Discord 錯誤回報中繼端點；目前為 `https://webhook.ymin.io/discord`。 |
 | `CONCURRENT_FRAGMENTS` | 傳給 yt-dlp 的同時分段下載數；目前為 `2`。 |
 | `PROGRESS_BAR_SECONDS` | 傳給 yt-dlp 的進度更新間隔；目前為 `2` 秒。 |
 | `SUBPROCESS_HEARTBEAT_SECONDS` | 外部程序未結束時記錄 heartbeat 的間隔；目前為 `60` 秒。 |

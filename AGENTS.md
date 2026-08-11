@@ -34,5 +34,5 @@
 
 ### 6. Notes
 
-- **Discord Webhook**: Intentionally base64-encoded in `YTDL.py` source. Do not move to env var.
+- **Discord reporting**: Clients send sanitized error summaries only to `https://webhook.ymin.io/discord`. The actual Discord Webhook credential belongs in the server-side Worker Secret and must never appear in tracked source, release files, command-line arguments, or logs.
 - **`ytdl/` Directory**: Intentionally kept empty. Do not remove or add `__init__.py`.
