@@ -32,10 +32,10 @@ YTDL 的目標是把下載流程做成「貼上網址即可開始」：先取得
 | MKV 封裝 | 影片與音訊合併為 MKV，並嘗試內嵌字幕、縮圖及中繼資料。 |
 | 全部字幕 | 要求 yt-dlp 取得所有可用字幕，排除 `live_chat`，並嵌入輸出檔。是否有字幕仍取決於影片來源。 |
 | 播放清單整理 | 播放清單／頻道會建立子資料夾；單支影片直接存到目前工作資料夾。 |
-| 中斷後續作 | 下載前會把中繼資料存入 `meta/`；下次開啟時可選擇繼續未完成項目或捨棄佇列。 |
-| 啟動維護 | 每次啟動會檢查程式更新、yt-dlp nightly、可攜式 Deno 及 FFmpeg／FFprobe。單一維護項目失敗時仍會保留 yt-dlp 的一般下載嘗試。 |
+| 中斷後續作 | 網址先保存到 `meta/` 的待處理佇列；即使尚未完成中繼資料擷取也能續作。重啟時可選擇繼續、保留稍後處理或明確捨棄。 |
+| 啟動維護 | 每次啟動會檢查程式更新、yt-dlp nightly、可攜式 Deno 及 FFmpeg／FFprobe。GUI 透過背景工作執行維護，主視窗可回應操作與取消。 |
 | 自動補齊 Python 套件 | 缺少 `requests` 時核心程式會透過 `pip` 安裝；GUI 缺少 `pyperclip` 時也會自動安裝。 |
-| 失敗診斷 | 顯示可追蹤的錯誤代碼，並將完整 yt-dlp 輸出或 traceback 納入診斷回報。 |
+| 失敗診斷 | 顯示可追蹤的錯誤代碼，並將 yt-dlp 輸出或 traceback 納入診斷回報；超過保留上限時會標明截斷。 |
 
 ## 系統需求與準備
 
@@ -100,14 +100,14 @@ yt-dlp --version
 
 ```powershell
 cd D:\code\YTDL
-python YTDL.py
+python -B YTDL.py
 ```
 
 開啟圖形介面：
 
 ```powershell
 cd D:\code\YTDL
-python YTDL_mul.py
+python -B YTDL_mul.py
 ```
 
 您也可以用檔案總管直接開啟 `.py` 檔；不過建議第一次使用在 PowerShell 中執行，以便看見安裝、更新與錯誤訊息。輸出檔會寫入「啟動程式時的目前工作資料夾」，因此請先 `cd` 到想存放影片的位置。
@@ -120,10 +120,10 @@ python YTDL_mul.py
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip yt-dlp
-python YTDL.py
+python -B YTDL.py
 ```
 
-若 PowerShell 阻擋啟用指令碼，請依公司的執行原則處理，或直接以 `.venv\Scripts\python.exe YTDL.py` 執行。
+若 PowerShell 阻擋啟用指令碼，請依公司的執行原則處理，或直接以 `.venv\Scripts\python.exe -B YTDL.py` 執行。
 
 ## 使用方式
 
@@ -132,7 +132,7 @@ python YTDL.py
 這是最直接、也最適合單支影片、播放清單或頻道下載的模式。
 
 ```powershell
-python YTDL.py
+python -B YTDL.py
 ```
 
 啟動完成後，依提示貼上網址，例如：
@@ -145,37 +145,39 @@ Enter YouTube URL (or 'exit'): https://www.youtube.com/watch?v=VIDEO_ID
 
 1. 執行啟動維護。
 2. 驗證網址是否為支援的 YouTube 格式。
-3. 僅取得中繼資料，寫入 `meta/` 等待下載。
-4. 對每個佇列項目選擇格式、下載並後處理。
-5. 成功的項目會移除自己的 `.json` 中繼資料檔；所有項目完成後會刪除空的 `meta/` 資料夾。
+3. 先保存待處理網址，再取得中繼資料，寫入 `meta/` 等待下載。
+4. 逐筆讀取影片中繼資料、選擇格式、下載並後處理。
+5. 成功的項目會移除自己的中繼資料檔；尚未完成的網址或影片保留供下次續作，完成後顯示本次成功、失敗與仍待處理的數量。
 
 輸入 `exit` 可結束程式。按下 `Ctrl+C` 可中斷目前命令列作業；尚未成功完成的項目會保留在暫存佇列中，下一次啟動時可選擇續作。
 
-當程式發現 `meta/` 內仍有資料時，會顯示：
+當程式發現 `meta/` 內仍有未完成資料時，會提供三種選擇：
 
 ```text
-Found temp files. Continue downloading? (Y/N)
+Unfinished downloads: continue / later / discard? [Y/L/D]
 ```
 
-- 輸入 `Y`：繼續下載目前佇列。
-- 輸入 `N`：刪除整個未完成佇列。
-- 輸入其他內容：程式結束，不會開始新下載。
+- **繼續（Y）**：重新擷取尚未取得中繼資料的網址，並下載未完成影片。
+- **稍後處理（L）**：保留佇列，回到輸入網址／主視窗；下一次開始批次下載時，會一起處理保留的項目。
+- **捨棄（D）**：明確選擇後刪除未完成佇列；已輸出的影片保留。
+
+取消對話框或關閉視窗會保留佇列，不會視為同意捨棄。
 
 ### 圖形介面模式：`YTDL_mul.py`
 
 圖形介面適合先收集多個網址、再依序下載：
 
 ```powershell
-python YTDL_mul.py
+python -B YTDL_mul.py
 ```
 
-主視窗出現前會先顯示「YTDL 準備中」小視窗，執行與命令列相同的啟動維護。完成後：
+主視窗開啟後會在背景執行與命令列相同的啟動維護，下載按鈕暫時停用。視窗會持續顯示準備進度並回應操作；關閉可取消準備作業，等待背景程序停止後結束。完成後：
 
 1. 按 **開始偵測 / Start Detecting**。
 2. 在瀏覽器或其他程式複製 YouTube 網址。
 3. 程式約每秒讀取一次剪貼簿，將新網址列到清單；相同字串的網址只會加入一次。
 4. 按 **全部下載 / Download All**。
-5. 程式先逐一取得所有網址的中繼資料，再逐一下載；視窗底部會顯示目前進度。
+5. 程式先保存所有待處理網址，再逐一取得中繼資料與下載；視窗底部會顯示目前進度，結束時顯示本次成功、失敗與仍待處理的數量。
 
 下載進行時，按鈕會暫時停用。關閉視窗時若下載仍在進行，程式會詢問是否離開；確認後會停止背景工作並終止目前的 yt-dlp／FFmpeg 程序樹，待程序結束後才關閉視窗。
 
@@ -239,7 +241,7 @@ python YTDL_mul.py
 
 ### 播放清單中繼資料
 
-下載播放清單項目時，程式會保留播放清單名稱、識別碼、網址、索引及其他取得到的播放清單欄位，並設定專輯／曲目相關中繼資料。各播放器顯示方式仍取決於 MKV 支援度與播放器本身。
+下載播放清單項目時，程式使用已保存的影片網址重新擷取該影片，並保留播放清單名稱、識別碼、網址、索引及其他取得到的播放清單欄位，設定專輯／曲目相關中繼資料。續作時不會因播放清單重新排序而改下載同一索引下的其他影片。各播放器顯示方式仍取決於 MKV 支援度與播放器本身。
 
 ## 啟動維護、更新與可攜式依賴
 
@@ -247,7 +249,8 @@ python YTDL_mul.py
 
 ```mermaid
 flowchart TD
-    A[啟動 YTDL.py 或 YTDL_mul.py] --> B{是否為開發版？}
+    A[啟動 YTDL.py 或 YTDL_mul.py] --> L[取得佇列與維護鎖]
+    L --> B{是否為開發版？}
     B -- 否 --> C[檢查 GitHub 最新 Release]
     C --> D{版本不同？}
     D -- 是 --> E[下載 self_update.py 更新程式並重新啟動]
@@ -256,12 +259,14 @@ flowchart TD
     E --> A
     F --> G[檢查／修復固定版本的 Deno]
     G --> H[檢查／修復 FFmpeg 與 FFprobe]
-    H --> I[開始互動或開啟 GUI]
+    H --> I[CLI 開始互動／GUI 啟用下載]
+    I --> J{發現未完成佇列？}
+    J -- 是 --> K[選擇繼續、稍後處理或捨棄]
 ```
 
 ### 程式本體更新
 
-非開發版會從 GitHub Releases 比較目前 `__version__` 與最新 tag。發現不同時，會下載 `self_update.py`、抓取最新 Release 原始碼，更新目前工作資料夾中的 `YTDL.py`，若原本有 `YTDL_mul.py` 也一併更新，然後重新啟動呼叫它的腳本。
+非開發版會從 GitHub Releases 比較目前 `__version__` 與最新 tag。發現不同時，會下載該 tag 的 `self_update.py` 與 Release 原始碼，核對程式版本後，更新程式所在資料夾中的 `YTDL.py`，若原本有 `YTDL_mul.py` 也一併更新，然後重新啟動呼叫它的腳本。更新前先暫存並驗證，替換或初始化失敗時會還原；若還原失敗，會保留備份並回報其位置。
 
 **開發環境例外：** 專案根目錄存在 `.gitignore` 時，`YTDL.py` 會把執行時版本設為 `dev` 並略過程式本體更新，避免工作樹被自動覆寫。這不會略過 yt-dlp、Deno 或 FFmpeg 的檢查。
 
@@ -275,20 +280,26 @@ flowchart TD
 
 下載 YouTube 內容時，若可攜式 Deno 可用，程式會把它透過 yt-dlp 的 `--js-runtimes deno:<路徑>` 傳入，以協助處理 JavaScript challenge。若 Deno 修復或驗證失敗，程式仍會嘗試不帶該 runtime 的 yt-dlp 流程。
 
+同一程式資料夾的下載佇列，以及同一工具資料夾的更新／修復作業，會透過鎖避免多個執行個體同時改寫。同一佇列已有其他視窗或命令列使用時，會提示您先完成或關閉該作業；共用工具的維護則會等待先前作業完成，GUI 可取消等待。
+
+新版更新器支援合作式取消：下載或驗證階段可以停止，已開始替換時會先完成替換或還原再退出。舊版更新器則使用有逾時的執行方式，避免因不支援取消協定而無限等待。
+
 > [!WARNING]
 > `yt-dlp --update-to nightly` 是否可更新取決於您當初安裝 yt-dlp 的方式。若以 pip 安裝而更新失敗，請手動執行 `python -m pip install --upgrade yt-dlp`。程式不會自動把 yt-dlp 安裝到系統中。
 
 ## 中斷續傳與暫存檔
 
-在真正下載檔案前，程式會將每個網址的資訊寫入程式資料夾下的 `meta/`。這個資料夾是待下載佇列，不是輸出資料夾。
+在取得中繼資料前，程式就會將待處理網址保存到程式資料夾下的 `meta/`；擷取成功後，再保存各影片的中繼資料。這個資料夾是待下載佇列，不是輸出資料夾。
 
 | 狀態 | `meta/` 行為 |
 | --- | --- |
+| 接受下載網址 | 保存尚待擷取的網址；意外關閉後也能重新擷取。 |
 | 成功取得中繼資料 | 為每個內容建立一個 `.json` 項目。 |
 | 單一影片下載成功 | 刪除該影片的 `.json` 項目。 |
 | 下載失敗／中斷 | 保留 `.json`，讓下次啟動時能續作。 |
 | 所有項目成功 | 移除空的 `meta/` 資料夾。 |
-| 使用者拒絕續作 | CLI 會刪除整個 `meta/`；GUI 也會在對話框中選取消時嘗試刪除。 |
+| 稍後處理／取消／關閉視窗 | 保留佇列。 |
+| 使用者明確選擇捨棄 | 刪除未完成佇列。 |
 
 若確定不需要恢復任何下載，可以在程式完全關閉後手動刪除專案資料夾中的 `meta/`。這會丟棄未完成佇列，但不會刪除已輸出的影片檔。
 
@@ -300,7 +311,7 @@ flowchart TD
 
 - 錯誤代碼、錯誤類型、作業名稱與程式／Windows 版本；
 - 發生問題的網址與影片標題（若程式已取得）；
-- yt-dlp 完整輸出或 Python traceback，作為附加診斷文字檔；
+- yt-dlp 輸出或 Python traceback，作為附加診斷文字檔；
 - 若診斷內容超過 8 MiB，僅保留最後一段內容並標記截斷。
 
 程式刻意不蒐集 Windows 使用者帳號或電腦名稱；但**網址、影片標題、yt-dlp 日誌與 traceback 仍可能含有您不想外傳的資訊**。Discord Webhook Secret 只應保存在 Worker 端，請勿公開或提交到原始碼。
@@ -328,32 +339,42 @@ flowchart TD
 | `YTDL.py` | 核心模組與命令列入口：網址檢查、格式挑選、佇列、下載、錯誤處理與啟動維護。 |
 | `YTDL_mul.py` | Tkinter 圖形介面入口：剪貼簿監控、批次佇列與下載進度。 |
 | `self_update.py` | 程式本體、可攜式 Deno、FFmpeg／FFprobe 的下載與修復腳本。 |
-| `tests/test_youtube_url_parsing.py` | 支援與拒絕的 YouTube 網址格式測試。 |
-| `tests/test_preferred_format_selector.py` | 格式配對與排序策略測試。 |
-| `.github/workflows/auto-release.yml` | 版本 tag 推送後建立 GitHub Release 與原始碼 zip 的流程。 |
-| `meta/` | 執行期間產生的未完成下載中繼資料；已由 `.gitignore` 排除。 |
+| `tests/test_youtube_url_parsing.py` | 網址格式與下載流程回歸測試。 |
+| `tests/test_preferred_format_selector.py` | 格式配對、排序與相關流程回歸測試。 |
+| `.github/workflows/auto-release.yml` | PR／main 推送的語法與測試檢查，以及通過檢查後的 tag Release 流程。 |
+| `meta/` | 執行期間產生的待處理網址與未完成影片中繼資料；已由 `.gitignore` 排除。 |
 
 ## 開發、測試與發布
 
 ### 本機測試
 
-專案使用 Python 標準函式庫的 `unittest`。在專案根目錄執行：
+專案使用 Python 標準函式庫的 `unittest`。先安裝測試所需套件，再在專案根目錄執行：
 
 ```powershell
-python -m unittest discover -s tests -v
+python -B -m pip install --no-compile requests pyperclip
+python -B -m unittest discover -s tests -v
 ```
 
-提交前至少執行語法檢查：
+提交前至少執行語法檢查。以下直接在記憶體編譯，不會產生 `.pyc` 或 `__pycache__/`：
 
 ```powershell
-python -m py_compile YTDL.py YTDL_mul.py self_update.py
+@'
+from pathlib import Path
+
+paths = sorted(Path('.').glob('*.py')) + sorted(Path('tests').rglob('*.py'))
+for path in paths:
+    compile(path.read_bytes(), str(path), 'exec')
+print(f'Syntax checked {len(paths)} Python files.')
+'@ | python -B -
 ```
 
 再執行測試：
 
 ```powershell
-python -m unittest discover -s tests -v
+python -B -m unittest discover -s tests -v
 ```
+
+入口腳本會在匯入本地模組前停用 Python bytecode 快取，更新與重新啟動使用 `-B` 並傳遞 `PYTHONDONTWRITEBYTECODE=1`；執行期間補裝套件也使用 `--no-compile`。測試仍應使用 `-B`，確保匯入測試模組時也不會在專案內產生快取。CI 另外設定 `PYTHONDONTWRITEBYTECODE=1`，並在 Python 3.10 的 Windows 與 Ubuntu 環境執行同樣檢查。PR 與推送 `main` 僅驗證，不會發布 Release。
 
 ### 版本規則
 
@@ -383,13 +404,13 @@ vYYYY.MM.DD.NN
 
 ### 發布新版本
 
-GitHub Actions 會在推送 `v*` tag（或手動觸發工作流程）時，讀取 `YTDL.py` 的版本字串、建立 `YTDL.<版本>.zip`，並建立 GitHub Release。
+GitHub Actions 會在推送 `v*` tag 時，驗證日期與版本格式、確認 tag 完全等於 `YTDL.py` 的版本，並執行語法檢查與測試。所有檢查通過後，才建立 `YTDL.<版本>.zip` 與 GitHub Release。手動觸發時必須填入已存在的發布 tag；不能直接以分支建立 Release。
 
 建議流程：
 
 ```powershell
-python -m py_compile YTDL.py YTDL_mul.py self_update.py
-python -m unittest discover -s tests -v
+# 先執行上方的記憶體語法檢查，再執行測試。
+python -B -m unittest discover -s tests -v
 git add YTDL.py YTDL_mul.py self_update.py README.md
 git commit -m "Release v2026.07.22.02"
 git tag v2026.07.22.02

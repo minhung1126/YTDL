@@ -1,16 +1,118 @@
-name: "Auto Release"
+name: "Validate and Release"
 
 on:
-  # Trigger on tag push
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
-  # Allow manual trigger
+  pull_request:
+    branches:
+      - "main"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag matching YTDL.py (vYYYY.MM.DD.NN)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  validate:
+    name: "Validate (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: "Set up Python"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: "Install test dependencies"
+        run: python -B -m pip install requests pyperclip
+
+      - name: "Check syntax without bytecode files"
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          from pathlib import Path
+
+          paths = sorted(Path('.').glob('*.py')) + sorted(Path('tests').rglob('*.py'))
+          for path in paths:
+              compile(path.read_bytes(), str(path), 'exec')
+          print(f'Syntax checked {len(paths)} Python files.')
+          PY
+
+      - name: "Check release version"
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          IS_RELEASE: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
+        run: |
+          python -B - <<'PY'
+          import ast
+          import os
+          import re
+          from datetime import datetime
+          from pathlib import Path
+
+          tree = ast.parse(Path('YTDL.py').read_bytes(), filename='YTDL.py')
+          versions = [
+              node.value.value
+              for node in tree.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == '__version__' for target in node.targets)
+              and isinstance(node.value, ast.Constant)
+              and isinstance(node.value.value, str)
+          ]
+          if len(versions) != 1:
+              raise SystemExit('Expected one literal top-level __version__ in YTDL.py.')
+          version = versions[0]
+          pattern = r'v(\d{4})\.(\d{2})\.(\d{2})\.(\d{2})'
+
+          def validate_version(value):
+              match = re.fullmatch(pattern, value)
+              if not match or int(match.group(4)) < 1:
+                  raise SystemExit(f'Invalid release version: {value}; expected vYYYY.MM.DD.NN with NN >= 01.')
+              try:
+                  datetime.strptime('.'.join(match.groups()[:3]), '%Y.%m.%d')
+              except ValueError as error:
+                  raise SystemExit(f'Invalid release date: {value}') from error
+
+          validate_version(version)
+          if os.environ['IS_RELEASE'] == 'true':
+              tag = os.environ['RELEASE_TAG']
+              validate_version(tag)
+              if tag != version:
+                  raise SystemExit(f'Tag {tag} does not match YTDL.py version {version}.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'version={version}\n')
+          print(f'Validated source version: {version}')
+          PY
+
+      - name: "Run regression tests"
+        run: python -B -m unittest discover -s tests -v
+
   auto-release:
     name: "Auto Release"
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     runs-on: "ubuntu-latest"
 
     permissions:
@@ -19,28 +121,30 @@ jobs:
     steps:
       - name: "Checkout code"
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
-      - name: "Extract version info"
-        id: version_extractor
-        shell: bash
-        run: |
-          VERSION=$(grep '^__version__' YTDL.py | cut -d '"' -f 2)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
       - name: "Package Source Code"
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          zip "YTDL.${{ steps.version_extractor.outputs.version }}.zip" YTDL.py YTDL_mul.py
+          zip "YTDL.${VERSION}.zip" YTDL.py YTDL_mul.py
 
       - name: "Prepare release notes"
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          echo '點開 `Assets` 並下載 `YTDL.${{ steps.version_extractor.outputs.version }}.zip`（原始碼）。' > release_notes.md
+          printf '點開 `Assets` 並下載 `YTDL.%s.zip`（原始碼）。\n' "$VERSION" > release_notes.md
 
       - name: "Create Release"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
         shell: bash
         run: |
-          gh release create ${{ steps.version_extractor.outputs.version }} \
-            "YTDL.${{ steps.version_extractor.outputs.version }}.zip" \
-            --title "Release ${{ steps.version_extractor.outputs.version }}" \
+          gh release create "$VERSION" \
+            "YTDL.${VERSION}.zip" \
+            --verify-tag \
+            --title "Release $VERSION" \
             --notes-file "release_notes.md" \
             --generate-notes

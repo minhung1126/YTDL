@@ -1,9 +1,16 @@
 import json
+import io
 import os
+import sys
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from zipfile import ZipFile
 
 from YTDL import PreferredFormatSelector, Video
+import self_update
 
 
 def video(format_id, codec, height, fps=60, dynamic_range="SDR", protocol="https"):
@@ -153,6 +160,379 @@ class PreferredFormatSelectorTests(unittest.TestCase):
         format_index = args.index("-f")
         self.assertEqual(args[format_index + 1], "315+251")
         self.assertNotIn("-S", args)
+
+
+class UpdaterReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        # The optional override keeps sandbox test artifacts outside the repo.
+        temporary = tempfile.TemporaryDirectory(dir=os.environ.get("YTDL_TEST_TMPDIR"))
+        self.addCleanup(temporary.cleanup)
+        self.app_dir = Path(temporary.name)
+        self_update._CANCEL_EVENT.clear()
+        self.addCleanup(self_update._CANCEL_EVENT.clear)
+        self.report = self.patch("report_error_updater", return_value="test-error")
+        self.patch("print", create=True)
+        self.patch("_portable_target_dir", return_value=str(self.app_dir))
+        self.patch("_ffmpeg_build_date", side_effect=self.build_date)
+        self.lock_type = self_update._UpdateLock
+        self.lock_factory = self.patch("_UpdateLock", side_effect=self.make_lock)
+        self.locks = []
+        self.lock_events = []
+        for operation in ("get", "post"):
+            guard = mock.patch.object(
+                self_update.requests, operation,
+                side_effect=AssertionError("Updater tests must not access the network."),
+            )
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def patch(self, name, **kwargs):
+        patcher = mock.patch.object(self_update, name, **kwargs)
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+        return result
+
+    def make_lock(self, directory, scope="queue"):
+        lock = mock.Mock()
+        lock.acquire.side_effect = lambda: self.lock_events.append(("acquire", scope))
+        lock.release.side_effect = lambda: self.lock_events.append(("release", scope))
+        self.locks.append((directory, scope, lock))
+        return lock
+
+    @staticmethod
+    def zip_bytes(entries):
+        content = io.BytesIO()
+        with ZipFile(content, "w") as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
+        return content.getvalue()
+
+    @staticmethod
+    def build_date(path):
+        content = Path(path).read_bytes()
+        if content.startswith(b"invalid"):
+            return None
+        return 20260712 if content.startswith(b"new") else 20260701
+
+    def create_ffmpeg(self):
+        originals = {
+            "yt-dlp-ffmpeg.exe": b"old ffmpeg",
+            "yt-dlp-ffprobe.exe": b"old ffprobe",
+        }
+        for name, content in originals.items():
+            (self.app_dir / name).write_bytes(content)
+        return originals
+
+    def ffmpeg_update(self, entries=None):
+        if entries is None:
+            entries = [
+                ("build/bin/ffmpeg.exe", b"new ffmpeg"),
+                ("build/bin/ffprobe.exe", b"new ffprobe"),
+            ]
+        self.patch("_http_get_with_retry", return_value=SimpleNamespace(content=self.zip_bytes(entries)))
+        return self_update.update_ffmpeg(SimpleNamespace(), "", "20260712")
+
+    def assert_files(self, expected):
+        for name, content in expected.items():
+            self.assertEqual((self.app_dir / name).read_bytes(), content)
+
+    def assert_no_update_directories(self):
+        self.assertFalse(list(self.app_dir.glob(".ytdl-*")))
+
+    def test_incomplete_ffmpeg_archive_preserves_originals(self):
+        originals = self.create_ffmpeg()
+        self.assertFalse(self.ffmpeg_update([("build/bin/ffmpeg.exe", b"new ffmpeg")]))
+        self.assert_files(originals)
+        self.assert_no_update_directories()
+
+    def test_invalid_staged_ffmpeg_preserves_originals(self):
+        originals = self.create_ffmpeg()
+        self.assertFalse(self.ffmpeg_update([
+            ("build/bin/ffmpeg.exe", b"invalid ffmpeg"),
+            ("build/bin/ffprobe.exe", b"new ffprobe"),
+        ]))
+        self.assert_files(originals)
+        self.assert_no_update_directories()
+
+    def test_duplicate_ffmpeg_archive_preserves_originals(self):
+        originals = self.create_ffmpeg()
+        self.assertFalse(self.ffmpeg_update([
+            ("build/bin/ffmpeg.exe", b"new ffmpeg"),
+            ("build/bin/ffprobe.exe", b"new ffprobe"),
+            ("other/bin/ffmpeg.exe", b"new duplicate"),
+        ]))
+        self.assert_files(originals)
+        self.assert_no_update_directories()
+
+    def test_second_ffmpeg_replacement_failure_restores_both_originals(self):
+        originals = self.create_ffmpeg()
+        replace = os.replace
+
+        def fail_second(source, target):
+            if ".ytdl-ffmpeg-update-" in str(source) and Path(target).name == "yt-dlp-ffprobe.exe":
+                raise PermissionError("simulated FFprobe lock")
+            replace(source, target)
+
+        with mock.patch.object(self_update.os, "replace", side_effect=fail_second):
+            self.assertFalse(self.ffmpeg_update())
+        self.assert_files(originals)
+        self.assert_no_update_directories()
+
+    def test_ffmpeg_rollback_removes_a_newly_introduced_target(self):
+        originals = self.create_ffmpeg()
+        (self.app_dir / "yt-dlp-ffmpeg.exe").unlink()
+        replace = os.replace
+
+        def fail_second(source, target):
+            if ".ytdl-ffmpeg-update-" in str(source) and Path(target).name == "yt-dlp-ffprobe.exe":
+                raise PermissionError("simulated FFprobe lock")
+            replace(source, target)
+
+        with mock.patch.object(self_update.os, "replace", side_effect=fail_second):
+            self.assertFalse(self.ffmpeg_update())
+        self.assertFalse((self.app_dir / "yt-dlp-ffmpeg.exe").exists())
+        self.assert_files({"yt-dlp-ffprobe.exe": originals["yt-dlp-ffprobe.exe"]})
+        self.assert_no_update_directories()
+
+    def test_failed_ffmpeg_rollback_retains_original_backups(self):
+        originals = self.create_ffmpeg()
+        replace = os.replace
+
+        def fail_commit_and_restore(source, target):
+            if ((".ytdl-ffmpeg-update-" in str(source) and Path(target).name == "yt-dlp-ffprobe.exe")
+                    or Path(source).name.startswith(".restore-")):
+                raise PermissionError("simulated replacement lock")
+            replace(source, target)
+
+        with mock.patch.object(self_update.os, "replace", side_effect=fail_commit_and_restore):
+            self.assertFalse(self.ffmpeg_update())
+        backups = list(self.app_dir.glob(".ytdl-ffmpeg-backup-*"))
+        self.assertEqual(len(backups), 1)
+        for name, content in originals.items():
+            self.assertEqual((backups[0] / name).read_bytes(), content)
+        self.assertIn(str(backups[0]), self.report.call_args.args[0])
+        self.assertFalse(list(self.app_dir.glob(".ytdl-ffmpeg-update-*")))
+
+    def prepare_program_release(self, updated_source=b"marker = 'new release'\n", tag='v2026.10.12.01'):
+        if b'__version__' not in updated_source:
+            updated_source = f"__version__ = '{tag}'\n".encode() + updated_source
+        originals = {"YTDL.py": b"marker = 'old release'\n", "YTDL_mul.py": b"marker = 'old GUI'\n"}
+        for name, content in originals.items():
+            (self.app_dir / name).write_bytes(content)
+        self.patch("_http_get_with_retry", side_effect=[
+            SimpleNamespace(json=lambda: {"zipball_url": "https://example.invalid/release.zip", 'tag_name': tag}),
+            SimpleNamespace(content=self.zip_bytes([
+                ("release/YTDL.py", updated_source),
+                ("release/YTDL_mul.py", b"marker = 'new GUI'\n"),
+            ])),
+        ])
+        return originals
+
+    def test_program_initialization_runtime_error_rolls_back_even_with_cached_module(self):
+        previous_module = sys.modules["YTDL"]
+        originals = self.prepare_program_release(b"raise RuntimeError('simulated initialization failure')\n")
+        self.assertFalse(self_update.program_files_update("", str(self.app_dir)))
+        self.assert_files(originals)
+        self.assertIs(sys.modules["YTDL"], previous_module)
+        self.assert_no_update_directories()
+        self.assertEqual([scope for _, scope, _ in self.locks], ["queue"])
+        self.locks[0][2].release.assert_called_once()
+
+    def test_selected_release_tag_controls_metadata_and_program_version(self):
+        tag = 'v2026.10.12.01'
+        self.prepare_program_release(f"__version__ = '{tag}'\nmarker = 'new release'\n".encode(), tag)
+        self.patch('remove_legacy_pot_provider_files')
+        self.patch('ensure_portable_deno', return_value='deno.exe')
+        self.patch('update_ffmpeg', return_value=True)
+        with mock.patch.dict(os.environ, {'YTDL_UPDATE_TAG': tag}), mock.patch.dict(sys.modules):
+            self.assertTrue(self_update.program_files_update('', str(self.app_dir)))
+        self.assertTrue(self_update._http_get_with_retry.call_args_list[0].args[0].endswith('/releases/tags/' + tag))
+
+    def test_mismatched_downloaded_program_is_rejected_before_replacement(self):
+        tag = 'v2026.10.12.01'
+        originals = self.prepare_program_release(b"__version__ = 'v2026.10.12.02'\n", tag)
+        with mock.patch.dict(os.environ, {'YTDL_UPDATE_TAG': tag}):
+            self.assertFalse(self_update.program_files_update('', str(self.app_dir)))
+        self.assert_files(originals)
+        self.assertEqual(self.lock_events, [])
+        self.assert_no_update_directories()
+
+    def test_streaming_download_observes_cancel_and_closes_response(self):
+        response = mock.Mock()
+
+        def chunks(chunk_size):
+            yield b'first chunk'
+            self_update._CANCEL_EVENT.set()
+            yield b'second chunk'
+
+        response.iter_content.side_effect = chunks
+        with mock.patch.object(self_update.requests, 'get', return_value=response):
+            with self.assertRaises(InterruptedError):
+                self_update._http_get_with_retry('https://example.invalid/download', timeout=1)
+        response.close.assert_called_once()
+
+    def test_streaming_response_supports_json_and_finite_cooperative_reads(self):
+        response = mock.Mock()
+        response.iter_content.return_value = [b'{"tag_name":', b'"test"}']
+        with mock.patch.dict(os.environ, {'YTDL_COOPERATIVE_CANCEL': '1'}), \
+                mock.patch.object(self_update.requests, 'get', return_value=response) as get:
+            downloaded = self_update._http_get_with_retry('https://example.invalid/download', timeout=(10, 300))
+        self.assertEqual(downloaded.json(), {'tag_name': 'test'})
+        self.assertTrue(get.call_args.kwargs['stream'])
+        self.assertEqual(get.call_args.kwargs['timeout'], (10, 10))
+        response.close.assert_called_once()
+
+    def test_failed_program_rollback_keeps_recovery_backups(self):
+        originals = self.prepare_program_release(b"raise RuntimeError('simulated initialization failure')\n")
+        replace = os.replace
+
+        def fail_restore(source, target):
+            if Path(source).name.startswith(".restore-"):
+                raise PermissionError("simulated rollback lock")
+            replace(source, target)
+
+        with mock.patch.object(self_update.os, "replace", side_effect=fail_restore):
+            self.assertFalse(self_update.program_files_update("", str(self.app_dir)))
+        backups = list(self.app_dir.glob(".ytdl-program-backup-*"))
+        self.assertEqual(len(backups), 1)
+        for name, content in originals.items():
+            self.assertEqual((backups[0] / name).read_bytes(), content)
+        self.assertIn(str(backups[0]), self.report.call_args.args[0])
+        self.locks[0][2].release.assert_called_once()
+
+    def test_program_install_loads_new_source_and_locks_tools_before_repair(self):
+        previous_module = sys.modules["YTDL"]
+        self.prepare_program_release()
+        self.patch("remove_legacy_pot_provider_files")
+        self.patch("ensure_portable_deno", return_value="deno.exe")
+        ffmpeg = self.patch("update_ffmpeg", return_value=True)
+
+        def repair(module, endpoint):
+            self.assertEqual(self.lock_events, [("acquire", "queue"), ("acquire", "maintenance")])
+            return True
+
+        ffmpeg.side_effect = repair
+        with mock.patch.dict(sys.modules):
+            self.assertTrue(self_update.program_files_update("", str(self.app_dir)))
+            installed_module = ffmpeg.call_args.args[0]
+            self.assertIsNot(installed_module, previous_module)
+            self.assertEqual(installed_module.marker, "new release")
+        self.assertEqual([scope for _, scope, _ in self.locks], ["queue", "maintenance"])
+        for directory, _, lock in self.locks:
+            self.assertEqual(directory, str(self.app_dir))
+            lock.acquire.assert_called_once()
+            lock.release.assert_called_once()
+        self.assert_no_update_directories()
+        self.assertFalse((self.app_dir / "__pycache__").exists())
+        self.assertEqual(self.lock_events, [
+            ("acquire", "queue"), ("acquire", "maintenance"),
+            ("release", "maintenance"), ("release", "queue"),
+        ])
+
+    def test_updater_mutex_names_match_application_scopes(self):
+        from YTDL import DownloadQueueLock
+
+        for scope in ("queue", "maintenance"):
+            with self.subTest(scope=scope):
+                updater = self.lock_type(str(self.app_dir), scope)
+                application = DownloadQueueLock(str(self.app_dir), scope)
+                self.assertEqual(updater._name, application._name)
+
+    def test_updater_lock_waits_for_parent_and_closes_each_handle(self):
+        kernel32 = mock.Mock()
+        kernel32.CreateMutexW.side_effect = [101, 202]
+        lock = self.lock_type(str(self.app_dir))
+        with mock.patch.object(self_update.platform, "system", return_value="Windows"), \
+                mock.patch.object(self_update.ctypes, "WinDLL", create=True, return_value=kernel32), \
+                mock.patch.object(self_update.ctypes, "get_last_error", create=True, side_effect=[183, 0]), \
+                mock.patch.object(self_update.time, "sleep"):
+            lock.acquire()
+            self.assertEqual(lock._handle, 202)
+            lock.release()
+        self.assertEqual(kernel32.CloseHandle.call_args_list, [mock.call(101), mock.call(202)])
+        self.assertIsNone(lock._handle)
+
+    def test_busy_program_lock_preserves_existing_files(self):
+        originals = self.prepare_program_release()
+        self.lock_factory.side_effect = None
+        self.lock_factory.return_value.acquire.side_effect = TimeoutError("simulated busy application")
+        self.assertFalse(self_update.program_files_update("", str(self.app_dir)))
+        self.assert_files(originals)
+        self.assert_no_update_directories()
+
+    def test_ffmpeg_cancellation_before_work_never_reports_to_discord(self):
+        originals = self.create_ffmpeg()
+        self_update._CANCEL_EVENT.set()
+        self.assertFalse(self.ffmpeg_update())
+        self.assert_files(originals)
+        self.report.assert_not_called()
+        self.assert_no_update_directories()
+
+    def test_ffmpeg_cancellation_during_staging_preserves_originals(self):
+        originals = self.create_ffmpeg()
+        copy = self_update.shutil.copyfileobj
+
+        def cancel_after_copy(source, target):
+            copy(source, target)
+            self_update._CANCEL_EVENT.set()
+
+        with mock.patch.object(self_update.shutil, "copyfileobj", side_effect=cancel_after_copy):
+            self.assertFalse(self.ffmpeg_update())
+        self.assert_files(originals)
+        self.report.assert_not_called()
+        self.assert_no_update_directories()
+
+    def test_ffmpeg_cancellation_during_commit_finishes_the_pair(self):
+        self.create_ffmpeg()
+        replace = os.replace
+
+        def cancel_after_replace(source, target):
+            replace(source, target)
+            self_update._CANCEL_EVENT.set()
+
+        with mock.patch.object(self_update.os, "replace", side_effect=cancel_after_replace):
+            self.assertTrue(self.ffmpeg_update())
+        self.assert_files({"yt-dlp-ffmpeg.exe": b"new ffmpeg", "yt-dlp-ffprobe.exe": b"new ffprobe"})
+        self.report.assert_not_called()
+        self.assert_no_update_directories()
+
+    def test_deno_cancellation_after_validation_preserves_original(self):
+        deno = self.app_dir / "deno.exe"
+        deno.write_bytes(b"old deno")
+        self.patch("_http_get_with_retry", return_value=SimpleNamespace(content=self.zip_bytes([("deno.exe", b"new deno")])))
+        self.patch("platform", new=SimpleNamespace(system=lambda: "Windows"))
+
+        def version(path):
+            if Path(path).parent != self.app_dir:
+                self_update._CANCEL_EVENT.set()
+                return "2.9.3"
+            return "old"
+
+        self.patch("_installed_deno_version", side_effect=version)
+        module = SimpleNamespace(Config=SimpleNamespace(DENO_VERSION="2.9.3"))
+        self.assertIsNone(self_update.ensure_portable_deno(module, ""))
+        self.assertEqual(deno.read_bytes(), b"old deno")
+        self.report.assert_not_called()
+        self.assert_no_update_directories()
+
+    def test_retry_backoff_observes_requested_cancellation(self):
+        with mock.patch.object(self_update.requests, "get", side_effect=self_update.requests.RequestException("offline")), \
+                mock.patch.object(self_update._CANCEL_EVENT, "wait", side_effect=lambda _: self_update._CANCEL_EVENT.set()):
+            with self.assertRaises(InterruptedError):
+                self_update._http_get_with_retry("https://example.invalid/download", timeout=1)
+
+    def test_restart_disables_bytecode_in_arguments_and_child_environment(self):
+        caller = self.app_dir / "YTDL.py"
+        caller.write_text("pass\n", encoding="utf-8")
+        self.patch("program_files_update", return_value=True)
+        self.patch("_start_cancellation_listener")
+        with mock.patch.object(sys, "argv", ["self_update.py", str(caller), "", str(self.app_dir)]), \
+                mock.patch.object(self_update.subprocess, "Popen") as launch:
+            with self.assertRaises(SystemExit) as exit_result:
+                self_update.main()
+        self.assertEqual(exit_result.exception.code, 0)
+        self.assertEqual(launch.call_args.args[0], [sys.executable, "-B", str(caller)])
+        self.assertEqual(launch.call_args.kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
 
 
 if __name__ == "__main__":

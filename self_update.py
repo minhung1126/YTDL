@@ -1,15 +1,21 @@
 import sys
 sys.dont_write_bytecode = True
 import os
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 import io
 import json
+import ast
 import re
 import time
+import ctypes
+import hashlib
+import importlib.util
 import subprocess
 import traceback
 import platform
 import shutil
 import tempfile
+import threading
 from datetime import datetime, timezone
 from uuid import uuid4
 from zipfile import ZipFile
@@ -17,6 +23,13 @@ from typing import Optional
 
 MAX_DIAGNOSTIC_BYTES = 8 * 1024 * 1024
 DEFAULT_DISCORD_REPORT_ENDPOINT = "https://webhook.ymin.io/discord"
+COOPERATIVE_CANCEL_SUPPORTED = True
+_CANCEL_EVENT = threading.Event()
+_COMMIT_EVENT = threading.Event()
+
+
+class _UpdateCancelled(InterruptedError):
+    """A requested cancellation, rather than an interrupted filesystem call."""
 
 try:
     import requests
@@ -24,18 +37,83 @@ except ImportError:
     print("[FATAL] requests library not found. Cannot proceed with update.", file=sys.stderr)
     sys.exit(1)
 
+def _check_cancelled():
+    if _CANCEL_EVENT.is_set():
+        raise _UpdateCancelled("Portable dependency repair was cancelled.")
+
+
+def _start_cancellation_listener():
+    if os.environ.get("YTDL_COOPERATIVE_CANCEL") != "1":
+        return
+
+    def listen():
+        try:
+            print('YTDL_COOPERATIVE_CANCEL_READY', flush=True)
+            for line in sys.stdin:
+                if line.strip().lower() == "cancel":
+                    _CANCEL_EVENT.set()
+                    return
+                if line.strip().lower() == 'commit':
+                    _COMMIT_EVENT.set()
+        except (OSError, ValueError):
+            pass
+        _CANCEL_EVENT.set()
+
+    threading.Thread(target=listen, name="updater-cancellation", daemon=True).start()
+
+
+def _begin_transaction():
+    """Require the parent to protect a commit before any installed file changes."""
+    _check_cancelled()
+    if os.environ.get('YTDL_COOPERATIVE_CANCEL') == '1':
+        _COMMIT_EVENT.clear()
+        print('YTDL_COMMIT_READY', flush=True)
+        while not _COMMIT_EVENT.wait(0.1):
+            _check_cancelled()
+        _check_cancelled()
+
+
+def _end_transaction():
+    if os.environ.get('YTDL_COOPERATIVE_CANCEL') == '1':
+        print('YTDL_COMMIT_DONE', flush=True)
+
+
+class _DownloadedResponse:
+    def __init__(self, content):
+        self.content = content
+
+    def json(self):
+        return json.loads(self.content)
+
+
 def _http_get_with_retry(url, max_retries=3, **kwargs):
     """GET request with exponential backoff retry."""
     last_exc = None
     for attempt in range(max_retries):
+        _check_cancelled()
         try:
-            resp = requests.get(url, **kwargs)
-            resp.raise_for_status()
-            return resp
+            if os.environ.get('YTDL_COOPERATIVE_CANCEL') == '1':
+                timeout = kwargs.get('timeout', (10, 10))
+                if not isinstance(timeout, tuple):
+                    timeout = (timeout, timeout)
+                kwargs['timeout'] = tuple(min(value, 10) for value in timeout)
+            resp = requests.get(url, stream=True, **kwargs)
+            try:
+                resp.raise_for_status()
+                chunks = []
+                for chunk in resp.iter_content(chunk_size=65536):
+                    _check_cancelled()
+                    if chunk:
+                        chunks.append(chunk)
+                _check_cancelled()
+                return _DownloadedResponse(b''.join(chunks))
+            finally:
+                resp.close()
         except requests.RequestException as e:
             last_exc = e
             if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)
+                _CANCEL_EVENT.wait(2 ** attempt)
+                _check_cancelled()
     raise last_exc
 
 def report_error_updater(message: str, discord_endpoint: str, operation: str = "Self-update") -> str:
@@ -103,9 +181,49 @@ def _ffmpeg_build_date(executable_path: str) -> Optional[int]:
     return int(match.group(1)) if result.returncode == 0 and match else None
 
 
+def _replace_staged_files(stage_dir, target_dir, backup_dir, filenames, replaced_files, original_files):
+    """Back up every original before attempting any replacement."""
+    for filename in filenames:
+        target_path = os.path.join(target_dir, filename)
+        if os.path.isfile(target_path):
+            shutil.copy2(target_path, os.path.join(backup_dir, filename))
+            original_files.add(filename)
+    for filename in filenames:
+        # Record the attempt first so an interruption after os.replace can roll
+        # back the target even before the next Python instruction runs.
+        replaced_files.append(filename)
+        os.replace(os.path.join(stage_dir, filename), os.path.join(target_dir, filename))
+
+
+def _rollback_replaced_files(target_dir, backup_dir, replaced_files, original_files):
+    """Restore targets while retaining the originals if any restoration fails."""
+    errors = []
+    for filename in reversed(replaced_files):
+        target_path = os.path.join(target_dir, filename)
+        try:
+            if filename in original_files:
+                backup_path = os.path.join(backup_dir, filename)
+                restore_path = os.path.join(backup_dir, f".restore-{filename}")
+                shutil.copy2(backup_path, restore_path)
+                os.replace(restore_path, target_path)
+            elif os.path.exists(target_path):
+                os.remove(target_path)
+        except Exception as error:
+            errors.append(f"{filename}: {error}")
+    return errors
+
+
 def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = None):
     """Repair portable FFmpeg tools below the verified minimum build date."""
+    stage_dir = None
+    backup_dir = None
+    target_dir = None
+    replaced_files = []
+    original_files = set()
+    discard_backup = True
+    transaction_started = False
     try:
+        _check_cancelled()
         # 1. Configuration
         configured_minimum = minimum_build_date
         if not configured_minimum:
@@ -150,6 +268,7 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                 "FFmpeg": _ffmpeg_build_date(ffmpeg_exe),
                 "FFprobe": _ffmpeg_build_date(ffprobe_exe),
             }
+            _check_cancelled()
             unreadable = [name for name, build_date in build_dates.items() if build_date is None]
             outdated = [
                 f"{name} ({build_date} < {minimum_build_date_value})"
@@ -180,11 +299,14 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
         
         print(f"Download URL: {zip_url}")
         resp = _http_get_with_retry(zip_url, timeout=(10, 300))
+        _check_cancelled()
+        stage_dir = tempfile.mkdtemp(prefix=".ytdl-ffmpeg-update-", dir=target_dir)
         
         print("Extracting FFmpeg binaries...")
         with ZipFile(io.BytesIO(resp.content)) as z:
             extracted_binaries = set()
             for member in z.namelist():
+                _check_cancelled()
                 # Extract all .exe files in 'bin/'
                 if '/bin/' in member and member.endswith('.exe'):
                     filename = os.path.basename(member)
@@ -198,8 +320,9 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                     else:
                         continue # Skip other files if any
                     
-                    target_path = os.path.join(target_dir, new_filename)
-                    # print(f"Extracting {filename} as {new_filename} to {target_dir}...")
+                    if new_filename in extracted_binaries:
+                        raise RuntimeError(f"Downloaded FFmpeg archive contains duplicate {filename}.")
+                    target_path = os.path.join(stage_dir, new_filename)
                     
                     with z.open(member) as source, open(target_path, 'wb') as target:
                         shutil.copyfileobj(source, target)
@@ -211,12 +334,11 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                 "Downloaded FFmpeg archive is missing required binaries: "
                 f"{', '.join(sorted(expected_binaries - extracted_binaries))}"
             )
-        if not all(os.path.isfile(path) for path in (ffmpeg_exe, ffprobe_exe)):
-            raise RuntimeError("FFmpeg update did not install both FFmpeg and FFprobe.")
         installed_build_dates = {
-            "FFmpeg": _ffmpeg_build_date(ffmpeg_exe),
-            "FFprobe": _ffmpeg_build_date(ffprobe_exe),
+            "FFmpeg": _ffmpeg_build_date(os.path.join(stage_dir, "yt-dlp-ffmpeg.exe")),
+            "FFprobe": _ffmpeg_build_date(os.path.join(stage_dir, "yt-dlp-ffprobe.exe")),
         }
+        _check_cancelled()
         invalid_binaries = [
             name for name, build_date in installed_build_dates.items()
             if build_date is None or build_date < minimum_build_date_value
@@ -226,14 +348,49 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                 "Downloaded FFmpeg archive did not meet the verified minimum build date "
                 f"{minimum_build_date_value}: {', '.join(invalid_binaries)}"
             )
-                        
+
+        backup_dir = tempfile.mkdtemp(prefix=".ytdl-ffmpeg-backup-", dir=target_dir)
+        _check_cancelled()
+        _begin_transaction()
+        transaction_started = True
+        discard_backup = False
+        _replace_staged_files(
+            stage_dir, target_dir, backup_dir,
+            ("yt-dlp-ffmpeg.exe", "yt-dlp-ffprobe.exe"), replaced_files, original_files,
+        )
+        discard_backup = True
         print(f"FFmpeg update completed. Binaries placed in {target_dir}")
 
         return True
 
-    except Exception as e:
-        report_error_updater(f"FFmpeg update failed: {e}\n{traceback.format_exc()}", discord_endpoint)
+    except _UpdateCancelled:
+        # Cancellation is observed before the transaction starts. Commit and
+        # rollback finish uninterrupted, so the installed pair stays together.
+        print("FFmpeg repair cancelled.")
         return False
+    except BaseException as error:
+        error_message = f"FFmpeg update failed: {error}\n{traceback.format_exc()}"
+        if backup_dir:
+            rollback_errors = _rollback_replaced_files(
+                target_dir, backup_dir, replaced_files, original_files,
+            )
+            discard_backup = not rollback_errors
+            if rollback_errors:
+                error_message += (
+                    f"\nRollback failed: {'; '.join(rollback_errors)}"
+                    f"\nOriginal binaries are retained in {backup_dir}."
+                )
+        report_error_updater(error_message, discord_endpoint, "FFmpeg update")
+        if not isinstance(error, Exception):
+            raise
+        return False
+    finally:
+        if stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if backup_dir and discard_backup:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        if transaction_started:
+            _end_transaction()
 
 def _config_value(YTDL_module, name, default=None):
     config = getattr(YTDL_module, "Config", YTDL_module)
@@ -285,27 +442,39 @@ def ensure_portable_deno(YTDL_module, discord_endpoint: str) -> Optional[str]:
 
     target_dir = _portable_target_dir(YTDL_module)
     deno_path = os.path.join(target_dir, "deno.exe")
-    if _installed_deno_version(deno_path) == deno_version:
-        print(f"Portable Deno is up to date ({deno_version}).")
-        return deno_path
-
-    stage_dir = tempfile.mkdtemp(prefix=".ytdl-deno-", dir=target_dir)
+    stage_dir = None
+    transaction_started = False
     try:
+        _check_cancelled()
+        installed_version = _installed_deno_version(deno_path)
+        _check_cancelled()
+        if installed_version == deno_version:
+            print(f"Portable Deno is up to date ({deno_version}).")
+            return deno_path
+        stage_dir = tempfile.mkdtemp(prefix=".ytdl-deno-", dir=target_dir)
         deno_zip_url = (
             "https://github.com/denoland/deno/releases/download/"
             f"v{deno_version}/deno-x86_64-pc-windows-msvc.zip"
         )
         print(f"Downloading portable Deno {deno_version}...")
         response = _http_get_with_retry(deno_zip_url, timeout=(10, 120))
+        _check_cancelled()
         stage_deno = os.path.join(stage_dir, "deno.exe")
         with ZipFile(io.BytesIO(response.content)) as archive:
             with archive.open("deno.exe") as source, open(stage_deno, "wb") as destination:
                 shutil.copyfileobj(source, destination)
         if _installed_deno_version(stage_deno) != deno_version:
+            _check_cancelled()
             raise RuntimeError("Downloaded deno.exe did not report the requested version.")
+        _check_cancelled()
+        _begin_transaction()
+        transaction_started = True
         os.replace(stage_deno, deno_path)
         print(f"Portable Deno installed at {deno_path}")
         return deno_path
+    except _UpdateCancelled:
+        print("Deno repair cancelled.")
+        return None
     except Exception:
         report_error_updater(
             f"Failed to download and install portable Deno.\n{traceback.format_exc()}",
@@ -314,7 +483,10 @@ def ensure_portable_deno(YTDL_module, discord_endpoint: str) -> Optional[str]:
         )
         return None
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if transaction_started:
+            _end_transaction()
 
 
 def remove_legacy_pot_provider_files(YTDL_module) -> None:
@@ -337,6 +509,66 @@ def remove_legacy_pot_provider_files(YTDL_module) -> None:
         print(f"Unable to remove obsolete PO Provider artifacts: {e}", file=sys.stderr)
 
 
+class _UpdateLock:
+    """Share the main application's named mutex without importing old code."""
+    def __init__(self, target_dir, scope="queue"):
+        normalized_dir = os.path.normcase(os.path.abspath(target_dir))
+        target_id = hashlib.sha256(normalized_dir.encode("utf-8")).hexdigest()[:24]
+        self._name = f"Local\\YTDL-{scope}-{target_id}"
+        self._handle = None
+
+    def acquire(self, timeout=60):
+        if platform.system() != "Windows":
+            raise RuntimeError("Application update locking is only supported on Windows.")
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        deadline = time.monotonic() + timeout
+        while True:
+            handle = kernel32.CreateMutexW(None, False, self._name)
+            if not handle:
+                raise OSError(f"Unable to create the updater lock (Win32 error {ctypes.get_last_error()}).")
+            if ctypes.get_last_error() != 183:
+                self._handle = handle
+                return
+            kernel32.CloseHandle(handle)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Another YTDL process is still using the application or its portable tools.")
+            time.sleep(0.1)
+
+    def release(self):
+        if self._handle is None:
+            return
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+            kernel32.CloseHandle.restype = ctypes.c_bool
+            kernel32.CloseHandle(self._handle)
+        finally:
+            self._handle = None
+
+
+def _load_updated_ytdl(app_dir):
+    """Execute the installed source, bypassing cached modules and bytecode."""
+    module_path = os.path.join(app_dir, "YTDL.py")
+    spec = importlib.util.spec_from_file_location("YTDL", module_path)
+    module = importlib.util.module_from_spec(spec)
+    previous_module = sys.modules.get("YTDL")
+    sys.modules["YTDL"] = module
+    try:
+        with open(module_path, "rb") as source:
+            exec(compile(source.read(), module_path, "exec"), module.__dict__)
+    except BaseException:
+        if previous_module is None:
+            sys.modules.pop("YTDL", None)
+        else:
+            sys.modules["YTDL"] = previous_module
+        raise
+    return module
+
+
 def program_files_update(discord_endpoint: str, app_dir: str):
     """Validate a release in a staging directory before replacing app files."""
     app_dir = os.path.abspath(app_dir)
@@ -347,11 +579,24 @@ def program_files_update(discord_endpoint: str, app_dir: str):
     stage_dir = None
     backup_dir = None
     replaced_files = []
+    original_files = set()
+    discard_backup = True
+    queue_lock = None
+    maintenance_lock = None
 
     try:
         print("Fetching latest release information...")
-        resp = _http_get_with_retry(f"{api_url}/releases/latest", timeout=10)
+        selected_tag = os.environ.get('YTDL_UPDATE_TAG')
+        if selected_tag and not re.fullmatch(r'v\d{4}\.\d{2}\.\d{2}\.\d{2}', selected_tag):
+            raise ValueError('Invalid selected release tag.')
+        release_path = f'tags/{selected_tag}' if selected_tag else 'latest'
+        resp = _http_get_with_retry(f"{api_url}/releases/{release_path}", timeout=10)
         release_data = resp.json()
+        expected_tag = selected_tag or release_data['tag_name']
+        if not isinstance(expected_tag, str) or not re.fullmatch(r'v\d{4}\.\d{2}\.\d{2}\.\d{2}', expected_tag):
+            raise ValueError('Release metadata has no valid version tag.')
+        if selected_tag and release_data.get('tag_name') != selected_tag:
+            raise ValueError('Release metadata does not match the selected tag.')
         zipfile_url = release_data['zipball_url']
         print(f'Release zip url: {zipfile_url}')
 
@@ -380,54 +625,56 @@ def program_files_update(discord_endpoint: str, app_dir: str):
                     )
                 file_content = zipfile.read(matches[0])
                 compile(file_content.decode("utf-8"), filename, "exec")
+                if filename == 'YTDL.py' and expected_tag:
+                    tree = ast.parse(file_content, filename=filename)
+                    versions = [node.value.value for node in tree.body
+                                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                                and any(isinstance(target, ast.Name) and target.id == '__version__'
+                                        for target in node.targets)]
+                    if versions != [expected_tag]:
+                        raise ValueError('Downloaded program version does not match the selected release tag.')
                 with open(os.path.join(stage_dir, filename), "wb") as staged_file:
                     staged_file.write(file_content)
 
+        queue_lock = _UpdateLock(app_dir)
+        queue_lock.acquire()
         print("Replacing program files...")
-        try:
-            for filename in final_extract_list:
-                target_path = os.path.join(app_dir, filename)
-                if os.path.isfile(target_path):
-                    shutil.copy2(target_path, os.path.join(backup_dir, filename))
-            for filename in final_extract_list:
-                os.replace(os.path.join(stage_dir, filename), os.path.join(app_dir, filename))
-                replaced_files.append(filename)
-        except Exception:
-            for filename in reversed(replaced_files):
-                backup_path = os.path.join(backup_dir, filename)
-                if os.path.isfile(backup_path):
-                    os.replace(backup_path, os.path.join(app_dir, filename))
-            raise
-
-    except Exception:
-        error_message = f"Failed to download or extract program files.\n{traceback.format_exc()}"
-        report_error_updater(error_message, discord_endpoint)
-        if stage_dir:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        discard_backup = False
+        _replace_staged_files(
+            stage_dir, app_dir, backup_dir, final_extract_list, replaced_files, original_files,
+        )
+        YTDL = _load_updated_ytdl(app_dir)
+        maintenance_lock = _UpdateLock(_portable_target_dir(YTDL), scope="maintenance")
+        maintenance_lock.acquire()
+        remove_legacy_pot_provider_files(YTDL)
+        ensure_portable_deno(YTDL, discord_endpoint)
+        update_ffmpeg(YTDL, discord_endpoint)
+        discard_backup = True
+    except BaseException as error:
+        error_message = f"Failed to install or initialize program files.\n{traceback.format_exc()}"
         if backup_dir:
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        return False
-
-    try:
-        import YTDL
-        # Since this script is a separate process, we can safely import the newly downloaded module.
-        # If this script were part of a larger, long-running app, we'd use importlib.reload().
-    except ImportError:
-        for filename in reversed(replaced_files):
-            backup_path = os.path.join(backup_dir, filename)
-            if os.path.isfile(backup_path):
-                os.replace(backup_path, os.path.join(app_dir, filename))
-        report_error_updater(f"Failed to import the updated YTDL.py module.\n{traceback.format_exc()}", discord_endpoint)
+            rollback_errors = _rollback_replaced_files(
+                app_dir, backup_dir, replaced_files, original_files,
+            )
+            discard_backup = not rollback_errors
+            if rollback_errors:
+                error_message += (
+                    f"\nRollback failed: {'; '.join(rollback_errors)}"
+                    f"\nOriginal program files are retained in {backup_dir}."
+                )
+        report_error_updater(error_message, discord_endpoint)
+        if not isinstance(error, Exception):
+            raise
         return False
     finally:
         if stage_dir:
             shutil.rmtree(stage_dir, ignore_errors=True)
-        if backup_dir:
+        if backup_dir and discard_backup:
             shutil.rmtree(backup_dir, ignore_errors=True)
-
-    remove_legacy_pot_provider_files(YTDL)
-    ensure_portable_deno(YTDL, discord_endpoint)
-    update_ffmpeg(YTDL, discord_endpoint)
+        if maintenance_lock:
+            maintenance_lock.release()
+        if queue_lock:
+            queue_lock.release()
     
     # --- Final Cleanup ---
     print("==================================================")
@@ -447,11 +694,12 @@ def program_files_update(discord_endpoint: str, app_dir: str):
     return True
 
 def main():
+    _start_cancellation_listener()
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-ffmpeg":
         discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
         try:
             import YTDL
-        except ImportError:
+        except Exception:
             report_error_updater(
                 f"Failed to import YTDL.py for FFmpeg repair.\n{traceback.format_exc()}",
                 discord_endpoint,
@@ -464,7 +712,7 @@ def main():
         discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
         try:
             import YTDL
-        except ImportError:
+        except Exception:
             report_error_updater(
                 f"Failed to import YTDL.py for Deno setup.\n{traceback.format_exc()}",
                 discord_endpoint,
@@ -491,7 +739,9 @@ def main():
     if caller_script_path and os.path.exists(caller_script_path):
         try:
             restart_cwd = launch_cwd if os.path.isdir(launch_cwd) else app_dir
-            subprocess.Popen([sys.executable, caller_script_path], cwd=restart_cwd)
+            restart_env = os.environ.copy()
+            restart_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            subprocess.Popen([sys.executable, "-B", caller_script_path], cwd=restart_cwd, env=restart_env)
             sys.exit(0)
         except Exception:
             error_message = f"Failed to restart the application at {caller_script_path}.\n{traceback.format_exc()}"
