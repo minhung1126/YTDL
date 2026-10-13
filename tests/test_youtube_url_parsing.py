@@ -341,6 +341,91 @@ class DownloadLifecycleTests(unittest.TestCase):
 
 
 class ProcessAndProductionTests(unittest.TestCase):
+    def run_heartbeat_timeline(self, *, duration, heartbeat_seconds=0.5, output_events=()):
+        # Drive the existing pipe readers from a fake clock so warning tests do
+        # not depend on child startup speed or operating-system scheduling.
+        clock = [0.0]
+        pending_output = list(output_events)
+        readers = {}
+        process = mock.Mock(pid=123, stdin=None, returncode=None)
+        process.stdout = mock.sentinel.stdout
+        process.stderr = mock.sentinel.stderr
+
+        def make_reader_thread(*, target, args, daemon):
+            thread = mock.Mock()
+            thread.start.side_effect = lambda: readers.__setitem__(args[0], (target, args[1]))
+            return thread
+
+        def advance_clock(seconds):
+            next_time = clock[0] + seconds
+            while pending_output and pending_output[0][0] <= next_time:
+                output_at, pipe, line = pending_output.pop(0)
+                clock[0] = output_at
+                target, output_file = readers[getattr(process, pipe)]
+                target(io.StringIO(line + '\n'), output_file)
+            clock[0] = next_time
+
+        def poll():
+            if clock[0] >= duration:
+                process.returncode = 0
+            return process.returncode
+
+        process.poll.side_effect = poll
+        with mock.patch.object(Config, 'SUBPROCESS_HEARTBEAT_SECONDS', heartbeat_seconds), \
+                mock.patch.object(YTDL.subprocess, 'Popen', return_value=process), \
+                mock.patch.object(YTDL.threading, 'Thread', side_effect=make_reader_thread), \
+                mock.patch.object(YTDL.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(YTDL.time, 'sleep', side_effect=advance_clock), \
+                mock.patch.object(YTDL.sys, 'stdout', None), \
+                mock.patch.object(YTDL.sys, 'stderr', None), \
+                self.assertLogs(level='DEBUG') as captured:
+            returncode, output = SubprocessRunner.run(['fake-downloader'])
+        self.assertEqual(returncode, 0)
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+        heartbeats = [record for record in captured.records
+                      if record.getMessage().startswith('Subprocess heartbeat:')]
+        return heartbeats, output
+
+    def test_active_output_on_both_pipes_keeps_heartbeats_at_debug(self):
+        events = (
+            (0.25, 'stderr', '[download] 29.9%'),
+            (0.5, 'stdout', '[download] 30.0%'),
+            (0.75, 'stdout', '[download] 30.1%'),
+            (1.0, 'stderr', '[download] 30.2%'),
+            (1.25, 'stderr', '[download] 30.3%'),
+            (1.5, 'stdout', '[download] 30.4%'),
+        )
+        heartbeats, output = self.run_heartbeat_timeline(duration=1.5, output_events=events)
+        self.assertEqual([record.levelname for record in heartbeats], ['DEBUG'] * 3)
+        for record, progress in zip(heartbeats, ['30.0%', '30.2%', '30.4%']):
+            self.assertIn(progress, record.getMessage())
+        self.assertIn('30.4%', output)
+
+    def test_child_with_no_initial_output_keeps_periodic_warning(self):
+        heartbeats, output = self.run_heartbeat_timeline(duration=1.25)
+        self.assertEqual([record.levelname for record in heartbeats], ['WARNING'] * 2)
+        self.assertTrue(all('Last output: (none)' in record.getMessage() for record in heartbeats))
+        self.assertEqual(output, '')
+
+    def test_resumed_output_returns_heartbeat_to_debug(self):
+        heartbeats, output = self.run_heartbeat_timeline(duration=1.75, output_events=(
+            (0.75, 'stdout', '[download] resumed'),
+            (1.25, 'stderr', '[download] progress'),
+        ))
+        self.assertEqual([record.levelname for record in heartbeats], ['WARNING', 'DEBUG', 'DEBUG'])
+        self.assertIn('resumed', heartbeats[1].getMessage())
+        self.assertIn('progress', heartbeats[2].getMessage())
+        self.assertIn('progress', output)
+
+    def test_idle_threshold_uses_fractional_seconds_before_display_rounding(self):
+        for events, expected_level in [((), 'WARNING'), (((0.2, 'stdout', 'recent output'),), 'DEBUG')]:
+            with self.subTest(expected_level=expected_level):
+                heartbeats, _ = self.run_heartbeat_timeline(
+                    duration=1.0, heartbeat_seconds=0.6, output_events=events)
+                self.assertEqual([record.levelname for record in heartbeats], [expected_level])
+                self.assertIn('no output for 0s', heartbeats[0].getMessage())
+
     def test_runtime_dependency_install_does_not_compile_bytecode(self):
         with mock.patch.object(YTDL.subprocess, 'run') as install, mock.patch('builtins.print'):
             YTDL.DependencyManager.check_and_install('nonexistent_ytdl_dependency_test')

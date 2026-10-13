@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from collections import deque
 
 # --- App Versioning ---
-__version__ = "v2026.10.13.01"
+__version__ = "v2026.10.13.02"
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gitignore')):
     __version__ = "dev"
 # ----------------------
@@ -761,14 +761,18 @@ class SubprocessRunner:
                 now = time.monotonic()
                 if now >= next_heartbeat_at:
                     with output_lock:
-                        idle_seconds = int(now - last_output_at)
+                        idle_seconds = max(0.0, now - last_output_at)
                         latest_line = last_output_line
-                    logging.warning(
+                    # Routine progress is already visible in the console. Warn
+                    # only after a full heartbeat interval without either pipe
+                    # producing output; elapsed runtime alone is not a problem.
+                    logging.log(
+                        logging.WARNING if idle_seconds >= Config.SUBPROCESS_HEARTBEAT_SECONDS else logging.DEBUG,
                         "Subprocess heartbeat: PID %s is still running after %ss; "
                         "no output for %ss. Last output: %s",
                         process.pid,
                         int(now - started_at),
-                        idle_seconds,
+                        int(idle_seconds),
                         latest_line or "(none)",
                     )
                     next_heartbeat_at = now + Config.SUBPROCESS_HEARTBEAT_SECONDS
