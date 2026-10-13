@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from collections import deque
 
 # --- App Versioning ---
-__version__ = "v2026.10.12.01"
+__version__ = "v2026.10.13.01"
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gitignore')):
     __version__ = "dev"
 # ----------------------
@@ -169,7 +169,7 @@ class Config:
     _APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
     META_DIR = os.path.join(_APP_DIR, 'meta')
     EXECUTABLE = 'yt-dlp'
-    CONCURRENT_FRAGMENTS = "2"  # String: passed directly as CLI args to yt-dlp
+    CONCURRENT_FRAGMENTS = "8"  # String: passed directly as CLI args to yt-dlp
     PROGRESS_BAR_SECONDS = "2"  # String: passed directly as CLI args to yt-dlp
     SUBPROCESS_HEARTBEAT_SECONDS = 60
     MAX_SUBPROCESS_LOG_BYTES = 8 * 1024 * 1024
@@ -1633,6 +1633,8 @@ class YTDLManager:
             if downloaded_updater:
                 try:
                     os.remove(updater_path)
+                except FileNotFoundError:
+                    pass  # A production updater may already have removed itself.
                 except OSError:
                     logging.warning("Unable to remove temporary updater: %s", updater_path)
 

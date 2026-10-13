@@ -357,6 +357,83 @@ class UpdaterReliabilityTests(unittest.TestCase):
         self.assertEqual(self.lock_events, [])
         self.assert_no_update_directories()
 
+    def test_successful_program_update_removes_production_updater_after_unlocking(self):
+        self.prepare_program_release()
+        updater = self.app_dir / "self_update.py"
+        updater.write_text("temporary updater\n", encoding="utf-8")
+        self.patch("remove_legacy_pot_provider_files")
+        self.patch("ensure_portable_deno", return_value="deno.exe")
+        self.patch("update_ffmpeg", return_value=True)
+        cleanup = self_update._cleanup_production_updater
+
+        def cleanup_after_unlocking(directory):
+            self.assertEqual(self.lock_events, [
+                ("acquire", "queue"), ("acquire", "maintenance"),
+                ("release", "maintenance"), ("release", "queue"),
+            ])
+            cleanup(directory)
+
+        self.patch("_cleanup_production_updater", side_effect=cleanup_after_unlocking)
+        with mock.patch.dict(sys.modules):
+            self.assertTrue(self_update.program_files_update("", str(self.app_dir)))
+        self.assertFalse(updater.exists())
+
+    def test_development_updater_cleanup_preserves_tracked_script(self):
+        updater = self.app_dir / "self_update.py"
+        updater.write_text("development updater\n", encoding="utf-8")
+        (self.app_dir / ".gitignore").write_text("", encoding="utf-8")
+        self_update._cleanup_production_updater(str(self.app_dir))
+        self.assertEqual(updater.read_text(encoding="utf-8"), "development updater\n")
+
+    def test_failed_program_update_retains_production_updater(self):
+        self.prepare_program_release(b"raise RuntimeError('initialization failed')\n")
+        updater = self.app_dir / "self_update.py"
+        updater.write_text("temporary updater\n", encoding="utf-8")
+        self.assertFalse(self_update.program_files_update("", str(self.app_dir)))
+        self.assertTrue(updater.is_file())
+
+    def test_updater_cleanup_permission_failure_remains_noncritical(self):
+        updater = self.app_dir / "self_update.py"
+        updater.write_text("temporary updater\n", encoding="utf-8")
+        with mock.patch.object(self_update.os, "remove", side_effect=PermissionError("locked updater")):
+            self_update._cleanup_production_updater(str(self.app_dir))
+        self.assertTrue(updater.is_file())
+        self.report.assert_not_called()
+
+    def test_component_only_success_removes_production_updater(self):
+        self.patch("_start_cancellation_listener")
+        module = SimpleNamespace(Config=SimpleNamespace(_APP_DIR=str(self.app_dir)))
+        for flag, operation, result in (
+                ("--ensure-ffmpeg", "update_ffmpeg", True),
+                ("--ensure-deno", "ensure_portable_deno", "deno.exe")):
+            with self.subTest(flag=flag):
+                updater = self.app_dir / "self_update.py"
+                updater.write_text("temporary updater\n", encoding="utf-8")
+                with mock.patch.dict(sys.modules, {"YTDL": module}), \
+                        mock.patch.object(sys, "argv", [str(updater), flag, ""]), \
+                        mock.patch.object(self_update, operation, return_value=result):
+                    with self.assertRaises(SystemExit) as exited:
+                        self_update.main()
+                self.assertEqual(exited.exception.code, 0)
+                self.assertFalse(updater.exists())
+
+    def test_component_only_failure_retains_production_updater(self):
+        self.patch("_start_cancellation_listener")
+        module = SimpleNamespace(Config=SimpleNamespace(_APP_DIR=str(self.app_dir)))
+        for flag, operation, result in (
+                ("--ensure-ffmpeg", "update_ffmpeg", False),
+                ("--ensure-deno", "ensure_portable_deno", None)):
+            with self.subTest(flag=flag):
+                updater = self.app_dir / "self_update.py"
+                updater.write_text("temporary updater\n", encoding="utf-8")
+                with mock.patch.dict(sys.modules, {"YTDL": module}), \
+                        mock.patch.object(sys, "argv", [str(updater), flag, ""]), \
+                        mock.patch.object(self_update, operation, return_value=result):
+                    with self.assertRaises(SystemExit) as exited:
+                        self_update.main()
+                self.assertEqual(exited.exception.code, 1)
+                self.assertTrue(updater.is_file())
+
     def test_streaming_download_observes_cancel_and_closes_response(self):
         response = mock.Mock()
 

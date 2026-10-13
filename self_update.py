@@ -569,6 +569,21 @@ def _load_updated_ytdl(app_dir):
     return module
 
 
+def _cleanup_production_updater(app_dir):
+    """Discard the temporary updater once a production update has completed."""
+    app_dir = os.path.abspath(app_dir)
+    if os.path.exists(os.path.join(app_dir, ".gitignore")):
+        return
+    updater_path = os.path.join(app_dir, "self_update.py")
+    try:
+        os.remove(updater_path)
+        print("Removed temporary self_update.py.")
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Unable to remove temporary self_update.py: {error}", file=sys.stderr)
+
+
 def program_files_update(discord_endpoint: str, app_dir: str):
     """Validate a release in a staging directory before replacing app files."""
     app_dir = os.path.abspath(app_dir)
@@ -691,6 +706,7 @@ def program_files_update(discord_endpoint: str, app_dir: str):
         except OSError as e:
             print(f"Error removing __pycache__: {e}")
 
+    _cleanup_production_updater(app_dir)
     return True
 
 def main():
@@ -706,7 +722,10 @@ def main():
                 "FFmpeg update",
             )
             sys.exit(1)
-        sys.exit(0 if update_ffmpeg(YTDL, discord_endpoint) else 1)
+        succeeded = update_ffmpeg(YTDL, discord_endpoint)
+        if succeeded:
+            _cleanup_production_updater(_config_value(YTDL, "_APP_DIR", os.path.dirname(os.path.abspath(__file__))))
+        sys.exit(0 if succeeded else 1)
 
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-deno":
         discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
@@ -719,7 +738,10 @@ def main():
                 "Deno update",
             )
             sys.exit(1)
-        sys.exit(0 if ensure_portable_deno(YTDL, discord_endpoint) else 1)
+        succeeded = bool(ensure_portable_deno(YTDL, discord_endpoint))
+        if succeeded:
+            _cleanup_production_updater(_config_value(YTDL, "_APP_DIR", os.path.dirname(os.path.abspath(__file__))))
+        sys.exit(0 if succeeded else 1)
 
     caller_script_path = sys.argv[1] if len(sys.argv) > 1 else None
     discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT

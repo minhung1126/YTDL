@@ -321,6 +321,24 @@ class DownloadLifecycleTests(unittest.TestCase):
         self.assertIn('-B', launch.call_args.args[0])
         self.assertNotIn('stdin', launch.call_args.kwargs)
 
+    def test_component_updater_self_cleanup_does_not_log_a_failure(self):
+        updater = Path(self.temp.name) / 'self_update.py'
+
+        def repair(*args, **kwargs):
+            updater.unlink()
+            return 0, 'repaired'
+
+        with mock.patch.object(Config, '_APP_DIR', self.temp.name), \
+                mock.patch.object(YTDL, '_http_get_with_retry', return_value=mock.Mock(
+                    content=b'COOPERATIVE_CANCEL_SUPPORTED = True\n')), \
+                mock.patch.object(SubprocessRunner, 'run', side_effect=repair), \
+                mock.patch('logging.warning') as warning:
+            status = mock.Mock(side_effect=[(False, 'missing'), (True, 'ready')])
+            self.assertTrue(YTDLManager._ensure_component_with_updater(
+                status, '--ensure-deno', 'ready', 'Deno', 'Deno', 'not ready: %s', 'repair failed: %s'))
+        self.assertFalse(updater.exists())
+        warning.assert_not_called()
+
 
 class ProcessAndProductionTests(unittest.TestCase):
     def test_runtime_dependency_install_does_not_compile_bytecode(self):

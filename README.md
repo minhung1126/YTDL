@@ -220,7 +220,7 @@ python -B YTDL_mul.py
 - 以 `--embed-subs --sub-langs all,-live_chat` 內嵌所有可用字幕，但排除即時聊天室字幕。
 - 以 `--embed-thumbnail --embed-metadata` 內嵌縮圖與元資料。
 - 以 `--force-ipv4` 建立 IPv4 連線。
-- 使用 `--concurrent-fragments 2` 同時下載分段，並以兩秒間隔回報進度。
+- 使用 `--concurrent-fragments 8`（等同 `-N 8`）同時下載最多 8 個 DASH／HLS native 分段，並以兩秒間隔回報進度；直接 HTTP 下載不受此參數影響。
 - 透過 `FFmpeg:-nostdin` 避免 GUI／背景程序的 FFmpeg 等待主控台輸入。
 - 以 `--verbose` 取得足供診斷的詳細輸出。
 
@@ -266,7 +266,7 @@ flowchart TD
 
 ### 程式本體更新
 
-非開發版會從 GitHub Releases 比較目前 `__version__` 與最新 tag。發現不同時，會下載該 tag 的 `self_update.py` 與 Release 原始碼，核對程式版本後，更新程式所在資料夾中的 `YTDL.py`，若原本有 `YTDL_mul.py` 也一併更新，然後重新啟動呼叫它的腳本。更新前先暫存並驗證，替換或初始化失敗時會還原；若還原失敗，會保留備份並回報其位置。
+非開發版會從 GitHub Releases 比較目前 `__version__` 與最新 tag。發現不同時，會下載該 tag 的 `self_update.py` 與 Release 原始碼，核對程式版本後，更新程式所在資料夾中的 `YTDL.py`，若原本有 `YTDL_mul.py` 也一併更新，然後重新啟動呼叫它的腳本。更新前先暫存並驗證，替換或初始化失敗時會還原；若還原失敗，會保留備份並回報其位置。正式版成功更新後會刪除暫時下載的 `self_update.py`，Deno／FFmpeg 單獨修復成功後也會清理；程式本體更新失敗則保留更新器。
 
 **開發環境例外：** 專案根目錄存在 `.gitignore` 時，`YTDL.py` 會把執行時版本設為 `dev` 並略過程式本體更新，避免工作樹被自動覆寫。這不會略過 yt-dlp、Deno 或 FFmpeg 的檢查。
 
@@ -396,7 +396,7 @@ vYYYY.MM.DD.NN
 | `DENO_VERSION` | 要求的可攜式 Deno 版本。 |
 | `FFMPEG_MIN_BUILD_DATE` | 可接受的 FFmpeg／FFprobe 最低 build 日期，格式為 `YYYYMMDD`。 |
 | `DISCORD_REPORT_ENDPOINT` | Discord 錯誤回報中繼端點；目前為 `https://webhook.ymin.io/discord`。 |
-| `CONCURRENT_FRAGMENTS` | 傳給 yt-dlp 的同時分段下載數；目前為 `2`。 |
+| `CONCURRENT_FRAGMENTS` | 傳給 yt-dlp 的同時分段下載數（`-N`）；目前為 `8`。 |
 | `PROGRESS_BAR_SECONDS` | 傳給 yt-dlp 的進度更新間隔；目前為 `2` 秒。 |
 | `SUBPROCESS_HEARTBEAT_SECONDS` | 外部程序未結束時記錄 heartbeat 的間隔；目前為 `60` 秒。 |
 
