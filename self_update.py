@@ -221,6 +221,17 @@ def _format_updater_discord_content(
     return f"{prefix}{safe_summary[:available]}{truncation_suffix}"
 
 
+def _show_gui_error_dialog(title: str, detail: str) -> None:
+    import tkinter as tk
+    from tkinter import messagebox
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        messagebox.showerror(title, detail, parent=root)
+    finally:
+        root.destroy()
+
+
 def _safe_wait_for_exit(error_message: Optional[str] = None, error_id: Optional[str] = None) -> None:
     if sys.stdin is not None and not getattr(sys.stdin, "closed", False):
         try:
@@ -230,17 +241,10 @@ def _safe_wait_for_exit(error_message: Optional[str] = None, error_id: Optional[
             return
     if error_message:
         try:
-            import tkinter as tk
-            from tkinter import messagebox
-            root = tk.Tk()
-            root.withdraw()
-            try:
-                detail = error_message
-                if error_id:
-                    detail = f"{error_message}\n\n錯誤代碼 | Error ID: {error_id}"
-                messagebox.showerror("YTDL Updater Error", detail, parent=root)
-            finally:
-                root.destroy()
+            detail = error_message
+            if error_id:
+                detail = f"{error_message}\n\n錯誤代碼 | Error ID: {error_id}"
+            _show_gui_error_dialog("YTDL Updater Error", detail)
         except Exception:
             pass
 

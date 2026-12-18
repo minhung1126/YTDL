@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from collections import deque
 
 # --- App Versioning ---
-__version__ = "v2026.12.18.01"
+__version__ = "v2026.12.18.02"
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gitignore')):
     __version__ = "dev"
 # ----------------------

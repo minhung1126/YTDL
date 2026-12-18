@@ -751,6 +751,7 @@ class UpdaterErrorReportingTests(unittest.TestCase):
             caller.write_text("pass\n", encoding="utf-8")
             with mock.patch.object(self_update, "_start_cancellation_listener"), \
                     mock.patch.object(self_update, "program_files_update", return_value=False) as update, \
+                    mock.patch.object(self_update, "_show_gui_error_dialog") as show_dialog, \
                     mock.patch.dict(os.environ, {"YTDL_DISCORD_REPORT_ENDPOINT": "https://example.invalid/hook"}), \
                     mock.patch.object(self_update.sys, "stdin", None), \
                     mock.patch.object(sys, "argv", ["self_update.py", str(caller), "--app-dir", temp, "--launch-cwd", temp]):
@@ -758,6 +759,7 @@ class UpdaterErrorReportingTests(unittest.TestCase):
                     self_update.main()
             self.assertEqual(exited.exception.code, 1)
             update.assert_called_once_with("https://example.invalid/hook", temp)
+            show_dialog.assert_called_once()
 
             with mock.patch.object(self_update, "_start_cancellation_listener"), \
                     mock.patch.object(self_update, "program_files_update", return_value=True) as update, \
