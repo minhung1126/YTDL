@@ -3,6 +3,7 @@ sys.dont_write_bytecode = True
 import unittest
 import io
 import json
+import logging
 import os
 import queue
 import shutil
@@ -533,7 +534,7 @@ class ProcessAndProductionTests(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         code = "import self_update as u; u._start_cancellation_listener(); " \
-               "u._begin_transaction(); print('commit-started',flush=True)"
+               "u._begin_transaction(); print('commit-' + 'started',flush=True)"
         with mock.patch.object(YTDL.sys, 'stdout', None), mock.patch.object(YTDL.sys, 'stderr', None):
             returncode, log = SubprocessRunner.run([sys.executable, '-B', '-c', code],
                                                    timeout=10, cancel_event=cancel, cooperative_cancel=True)
@@ -578,6 +579,10 @@ class GuiLifecycleTests(unittest.TestCase):
         app._ui_events = queue.Queue()
         app._cancel_download = threading.Event()
         app._closing = False
+        app._clipboard_backend = mock.Mock()
+        app._clipboard_failures = 0
+        app._batch_popup_count = 0
+        app._suppressed_batch_errors = []
         app._queue_lock = mock.Mock()
         return app
 
@@ -622,6 +627,387 @@ class GuiLifecycleTests(unittest.TestCase):
         app._wait_for_download_then_close()
         lock.release.assert_called_once()
         app.master.destroy.assert_called_once()
+
+    def test_startup_and_download_worker_exceptions_include_error_id(self):
+        app = self.make_app()
+        with mock.patch.object(YTDL.YTDLManager, 'run_startup_maintenance', side_effect=RuntimeError('boom')), \
+                mock.patch.object(YTDL.Logger, 'report_error', return_value='ERR-TEST-START1') as report, \
+                mock.patch.object(self.gui.messagebox, 'showerror') as showerror:
+            app._startup_worker()
+            app._process_ui_events()
+        report.assert_called_once()
+        self.assertEqual(report.call_args.kwargs['ctx'].operation, 'GUI startup')
+        showerror.assert_called_once()
+        self.assertIn('ERR-TEST-START1', showerror.call_args.args[1])
+
+        app = self.make_app()
+        with mock.patch.object(YTDL.YTDLManager, 'run_batch', side_effect=RuntimeError('worker boom')), \
+                mock.patch.object(YTDL.Logger, 'report_error', return_value='ERR-TEST-DL1') as report, \
+                mock.patch.object(self.gui.messagebox, 'showwarning') as showwarning:
+            app._download_worker(['https://youtube.com/watch?v=test'])
+            app._process_ui_events()
+        report.assert_called_once()
+        self.assertEqual(report.call_args.kwargs['ctx'].operation, 'GUI download worker')
+        self.assertIn('ERR-TEST-DL1', app.status_var.set.call_args.args[0])
+        showwarning.assert_called_once()
+        self.assertIn('ERR-TEST-DL1', showwarning.call_args.args[1])
+
+    def test_clipboard_polling_tolerates_transient_failures_and_reports_on_threshold(self):
+        app = self.make_app()
+        app.is_watching = True
+        app._clipboard_backend.paste.side_effect = [RuntimeError('locked 1'), RuntimeError('locked 2'), '']
+        with mock.patch.object(YTDL.Logger, 'report_error') as report, mock.patch('logging.warning'):
+            app.poll_clipboard()
+            self.assertTrue(app.is_watching)
+            self.assertEqual(app._clipboard_failures, 1)
+            app.poll_clipboard()
+            self.assertTrue(app.is_watching)
+            self.assertEqual(app._clipboard_failures, 2)
+            app.poll_clipboard()
+            self.assertTrue(app.is_watching)
+            self.assertEqual(app._clipboard_failures, 0)
+        report.assert_not_called()
+
+        app = self.make_app()
+        app.is_watching = True
+        app._clipboard_backend.paste.side_effect = RuntimeError('permanently unavailable')
+        with mock.patch.object(YTDL.Logger, 'report_error', return_value='ERR-CLIP-1') as report, \
+                mock.patch('logging.warning'):
+            app.poll_clipboard()
+            app.poll_clipboard()
+            self.assertTrue(app.is_watching)
+            app.poll_clipboard()
+        self.assertFalse(app.is_watching)
+        report.assert_called_once()
+        self.assertEqual(report.call_args.kwargs['ctx'].operation, 'Poll clipboard')
+        self.assertIn('ERR-CLIP-1', app.status_var.set.call_args.args[0])
+
+    def test_batch_error_popups_are_capped_and_summarized(self):
+        app = self.make_app()
+        for idx in range(5):
+            app._post_ui_event('error', f'Failure {idx}\n錯誤代碼: ERR-00000{idx}')
+        app._post_ui_event('batch_result', BatchResult(successful=0, failed=5, remaining=5), [])
+        with mock.patch.object(self.gui.messagebox, 'showwarning') as showwarning:
+            app._process_ui_events()
+        self.assertEqual(showwarning.call_count, 4)
+        summary_title, summary_body = showwarning.call_args_list[3].args[:2]
+        self.assertIn('Additional Download Failures', summary_title)
+        self.assertIn('2', summary_body)
+        self.assertIn('ERR-000003', summary_body)
+        self.assertIn('ERR-000004', summary_body)
+
+
+class ErrorReportingTests(unittest.TestCase):
+    def setUp(self):
+        YTDL.Logger.reset_report_state()
+        self.addCleanup(YTDL.Logger.reset_report_state)
+        for method in ('get', 'post'):
+            patcher = mock.patch.object(
+                YTDL.requests,
+                method,
+                side_effect=AssertionError(f'Tests must mock YTDL.requests.{method}.'),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_context_metadata_precedes_error_and_survives_truncation(self):
+        long_msg = ('x' * 1500) + '\n```\n' + ('y' * 1500)
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL.requests, 'post', return_value=mock.Mock(status_code=200)) as post:
+            YTDL.Logger.report_error(
+                long_msg,
+                ctx=YTDL.ErrorContext(
+                    operation='Download video',
+                    url='https://www.youtube.com/watch?v=abc',
+                    title='Sample Title',
+                    extra={'Exit code': '1'},
+                ),
+                sync=True,
+            )
+        payload = json.loads(post.call_args.kwargs['data']['payload_json'])
+        content = payload['content']
+        self.assertLessEqual(len(content), YTDL.Logger.DISCORD_CONTENT_LIMIT)
+        self.assertEqual(payload['allowed_mentions'], {'parse': []})
+        self.assertIn('Operation: Download video', content)
+        self.assertIn('URL: https://www.youtube.com/watch?v=abc', content)
+        self.assertIn('Title: Sample Title', content)
+        self.assertIn('Exit code: 1', content)
+        self.assertIn('Diagnostic: attached error_details.txt', content)
+        self.assertLess(content.index('Exit code: 1'), content.index('**Error:**'))
+        self.assertEqual(content.count('```'), 2)
+        self.assertIn('完整內容請見附加的診斷檔', content)
+
+        inline_truncated = YTDL.Logger._format_discord_content('Header', 'z' * 3000, has_attachment=False)
+        self.assertLessEqual(len(inline_truncated), YTDL.Logger.DISCORD_CONTENT_LIMIT)
+        self.assertEqual(inline_truncated.count('```'), 2)
+        self.assertIn('已截斷', inline_truncated)
+        self.assertNotIn('診斷檔', inline_truncated)
+
+    def test_multipart_preserves_backticks_and_json_mode_sets_allowed_mentions(self):
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL.requests, 'post', return_value=mock.Mock(status_code=200)) as post:
+            YTDL.Logger.report_error(
+                'Download failed',
+                ctx=YTDL.ErrorContext(
+                    operation='Download video',
+                    log_output='line1\n```\ninside\n```\nline2',
+                ),
+                sync=True,
+            )
+        file_tuple = post.call_args.kwargs['files']['file']
+        self.assertEqual(file_tuple[0], 'terminal_log.txt')
+        self.assertEqual(file_tuple[2], 'text/plain; charset=utf-8')
+        self.assertIn('```\ninside\n```', file_tuple[1].read().decode('utf-8'))
+
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL.requests, 'post', return_value=mock.Mock(status_code=200)) as post:
+            YTDL.Logger.report_error('Short failure', ctx=YTDL.ErrorContext(operation='Quick check'), sync=True)
+        self.assertNotIn('files', post.call_args.kwargs)
+        self.assertEqual(post.call_args.kwargs['json']['allowed_mentions'], {'parse': []})
+
+    def test_diagnostic_attachment_preserves_valid_utf8_boundaries(self):
+        sample = '繁體中文診斷輸出測試\n' * 80
+        with mock.patch.object(YTDL.Logger, 'MAX_DIAGNOSTIC_BYTES', 256):
+            raw = YTDL.Logger._diagnostic_attachment(sample).getvalue()
+        self.assertLessEqual(len(raw), 256)
+        self.assertTrue(raw.startswith(b'[Diagnostic output exceeded'))
+        decoded = raw.decode('utf-8', errors='strict')
+        self.assertIn('診斷輸出測試', decoded)
+
+    def test_redact_sensitive_text_masks_paths_credentials_and_tokens(self):
+        sample = (
+            r'File "C:\Users\Alice\AppData\Local\YTDL.py" '
+            'and /home/alice/work and /Users/bob/Desktop '
+            'and D:\\CustomHome\\secretuser\\cfg '
+            'proxy=http://user1:SuperSecret99@proxy.example:8080\n'
+            'Authorization: Bearer topsecret_token\n'
+            'Proxy-Authorization: Basic dXNlcjpwYXNz\n'
+            'Cookie: SID=abc123\n'
+            'https://discord.com/api/webhooks/123456789/very_secret_hook'
+        )
+        with mock.patch.object(YTDL.os.path, 'expanduser', return_value='D:\\CustomHome\\secretuser'):
+            redacted = YTDL.Logger._redact_sensitive_text(sample)
+        for secret in ('Alice', 'alice', 'bob', 'secretuser', 'SuperSecret99', 'topsecret_token', 'dXNlcjpwYXNz', 'SID=abc123', 'very_secret_hook'):
+            self.assertNotIn(secret, redacted)
+        self.assertIn(r'C:\Users\<USER>', redacted)
+        self.assertIn('/home/<USER>', redacted)
+        self.assertIn('/Users/<USER>', redacted)
+        self.assertIn('<USER_HOME>', redacted)
+        self.assertIn('http://<REDACTED>:<REDACTED>@proxy.example:8080', redacted)
+        self.assertIn('<DISCORD_WEBHOOK_REDACTED>', redacted)
+
+    def test_remote_reporting_gates_and_throttling(self):
+        with mock.patch.object(YTDL, '__version__', 'dev'), \
+                mock.patch.object(YTDL.requests, 'post') as post:
+            YTDL.Logger.report_error('Dev error', sync=True)
+        post.assert_not_called()
+
+        with mock.patch.object(YTDL, '__version__', 'dev'), \
+                mock.patch.dict(os.environ, {'YTDL_FORCE_ERROR_REPORTING': '1'}), \
+                mock.patch.object(YTDL.requests, 'post', return_value=mock.Mock(status_code=200)) as post:
+            YTDL.Logger.report_error('Forced dev error', sync=True)
+        post.assert_called_once()
+
+        YTDL.Logger.reset_report_state()
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.dict(os.environ, {'YTDL_DISABLE_ERROR_REPORTING': '1'}), \
+                mock.patch.object(YTDL.requests, 'post') as post:
+            YTDL.Logger.report_error('Disabled error', sync=True)
+        post.assert_not_called()
+
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL.requests, 'post') as post:
+            YTDL.Logger.report_error(
+                'Private',
+                ctx=YTDL.ErrorContext(exception=YTDL.PrivateVideoError('Private')),
+                sync=True,
+            )
+        post.assert_not_called()
+
+        YTDL.Logger.reset_report_state()
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL.requests, 'post', return_value=mock.Mock(status_code=200)) as post:
+            YTDL.Logger.report_error('Same failure', ctx=YTDL.ErrorContext(operation='Op'), sync=True)
+            YTDL.Logger.report_error('Same failure', ctx=YTDL.ErrorContext(operation='Op'), sync=True)
+            for idx in range(10):
+                YTDL.Logger.report_error(f'Unique failure {idx}', ctx=YTDL.ErrorContext(operation='Op'), sync=True)
+        self.assertEqual(post.call_count, YTDL.Logger.MAX_REPORTS_PER_WINDOW)
+
+    def test_async_dispatch_flush_and_null_handler_setup(self):
+        delivered = threading.Event()
+
+        def slow_post(*args, **kwargs):
+            import time
+            time.sleep(0.05)
+            delivered.set()
+            return mock.Mock(status_code=200)
+
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL.requests, 'post', side_effect=slow_post):
+            error_id = YTDL.Logger.report_error('Async error', sync=False)
+            self.assertTrue(error_id.startswith('ERR-'))
+            YTDL.Logger.flush_reports(timeout=2.0)
+        self.assertTrue(delivered.is_set())
+
+        root_logger = logging.getLogger()
+        original_handlers = root_logger.handlers[:]
+        original_level = root_logger.level
+        try:
+            with mock.patch.object(YTDL.sys, 'stdout', None), mock.patch.object(YTDL.sys, 'stderr', None):
+                YTDL.Logger.setup()
+            self.assertTrue(any(isinstance(h, logging.NullHandler) for h in root_logger.handlers))
+        finally:
+            for handler in root_logger.handlers[:]:
+                root_logger.removeHandler(handler)
+                handler.close()
+            for handler in original_handlers:
+                root_logger.addHandler(handler)
+            root_logger.setLevel(original_level)
+
+    def test_detect_specific_error_only_checks_error_lines(self):
+        noisy_log = (
+            "[debug] Title: Private video & Video unavailable compilation\n"
+            "[info] Sign in to confirm your age notice in description\n"
+            "ERROR: Postprocessing: muxing failed unexpectedly\n"
+        )
+        self.assertIsNone(YTDLManager._detect_specific_error(noisy_log))
+
+        cases = [
+            ("ERROR: Executable not found: yt-dlp.", YTDL.ExecutableNotFoundError),
+            ("\x1b[0;31mERROR:\x1b[0m [youtube] abc: Private video. Sign in if you've been granted access", YTDL.PrivateVideoError),
+            ("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", YTDL.VideoUnavailableError),
+            ("ERROR: [youtube] abc: Video unavailable due to a copyright claim", YTDL.VideoUnavailableError),
+            ("ERROR: [youtube] abc: Sign in to confirm your age.", YTDL.AgeRestrictedError),
+            ("ERROR: [youtube] abc: Join this channel to get access to members-only content", YTDL.PremiumRequiredError),
+            ("ERROR: [youtube] abc: The uploader has not made this video available in your country", YTDL.GeoRestrictedError),
+            ("ERROR: [youtube] abc: This live event will begin in 2 hours.", YTDL.LiveEventNotStartedError),
+            ("ERROR: [youtube] abc: Sign in to confirm you\u2019re not a bot", YTDL.BotCheckError),
+            ("ERROR: unable to download video data: HTTP Error 429: Too Many Requests", YTDL.NetworkDownloadError),
+            ("ERROR: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)", YTDL.NetworkDownloadError),
+            ("ERROR: unable to write data: [Errno 28] No space left on device", YTDL.StorageSpaceError),
+        ]
+        for line, expected_cls in cases:
+            with self.subTest(line=line):
+                detected = YTDLManager._detect_specific_error(line)
+                self.assertIsInstance(detected, expected_cls)
+                self.assertFalse(detected.report)
+
+        self.assertIsNone(YTDLManager._detect_specific_error("ERROR: HTTP Error 403: Forbidden"))
+
+    def test_missing_executable_reports_once_and_subprocess_exception_propagates(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
+            meta_dir = Path(temp) / 'meta'
+            with mock.patch.object(Config, 'META_DIR', str(meta_dir)), \
+                    mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                    mock.patch.object(YTDL.subprocess, 'Popen', side_effect=FileNotFoundError('missing yt-dlp')), \
+                    mock.patch.object(YTDL.Logger, 'report_error', wraps=YTDL.Logger.report_error) as report:
+                ok, err = YTDLManager.dl_meta_from_url('https://www.youtube.com/watch?v=abc')
+            self.assertFalse(ok)
+            self.assertIn('ERR-', err)
+            self.assertEqual(report.call_count, 1)
+            self.assertIsInstance(report.call_args.kwargs['ctx'].exception, YTDL.ExecutableNotFoundError)
+
+            with mock.patch.object(YTDL.subprocess, 'Popen', side_effect=PermissionError('access denied')):
+                with self.assertRaises(YTDL.SubprocessError):
+                    SubprocessRunner.run(['yt-dlp'])
+            with mock.patch.object(Config, 'META_DIR', str(meta_dir)), \
+                    mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                    mock.patch.object(YTDL.subprocess, 'Popen', side_effect=PermissionError('access denied')), \
+                    mock.patch.object(YTDL.requests, 'post', return_value=mock.Mock(status_code=200)) as post, \
+                    mock.patch.object(YTDL.Logger, 'report_error', wraps=YTDL.Logger.report_error) as report:
+                ok, err = YTDLManager.dl_meta_from_url('https://www.youtube.com/watch?v=abc')
+                YTDL.Logger.flush_reports(timeout=2.0)
+            self.assertFalse(ok)
+            self.assertIn('ERR-', err)
+            self.assertEqual(report.call_count, 1)
+            self.assertIsInstance(report.call_args.kwargs['ctx'].exception, YTDL.SubprocessError)
+            post.assert_called_once()
+
+    def test_update_self_error_handling_and_env_endpoint(self):
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL, '_http_get_with_retry', side_effect=YTDL.requests.ConnectionError('offline')), \
+                mock.patch.object(YTDL.Logger, 'report_error') as report:
+            self.assertFalse(YTDLManager.update_self())
+        report.assert_not_called()
+
+        with mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                mock.patch.object(YTDL, '_http_get_with_retry', side_effect=ValueError('bad json')), \
+                mock.patch.object(YTDL.Logger, 'report_error') as report:
+            self.assertFalse(YTDLManager.update_self())
+        report.assert_called_once()
+        self.assertNotIn('Traceback', report.call_args.args[0])
+        ctx = report.call_args.kwargs['ctx']
+        self.assertEqual(ctx.operation, 'Self-update check')
+        self.assertIn('ValueError: bad json', ctx.traceback_str)
+
+        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
+            tag = 'v2099.01.01.01'
+            responses = [
+                mock.Mock(json=mock.Mock(return_value={'tag_name': tag})),
+                mock.Mock(content=b'COOPERATIVE_CANCEL_SUPPORTED = True\n'),
+            ]
+            with mock.patch.object(Config, '_APP_DIR', temp), \
+                    mock.patch.object(YTDL, '__version__', 'v2026.12.18.01'), \
+                    mock.patch.object(YTDL, '_http_get_with_retry', side_effect=responses), \
+                    mock.patch.object(YTDL.subprocess, 'Popen') as launch:
+                self.assertTrue(YTDLManager.update_self())
+            cmd = launch.call_args.args[0]
+            env = launch.call_args.kwargs['env']
+            self.assertNotIn(Config.DISCORD_REPORT_ENDPOINT, cmd)
+            self.assertIn('--app-dir', cmd)
+            self.assertIn('--launch-cwd', cmd)
+            self.assertEqual(env['YTDL_DISCORD_REPORT_ENDPOINT'], Config.DISCORD_REPORT_ENDPOINT)
+
+    def test_corrupted_meta_and_pending_records_propagate_error_ids(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
+            meta_dir = Path(temp) / 'meta'
+            meta_dir.mkdir()
+            (meta_dir / '_pending_bad.json').write_text('{bad json', encoding='utf-8')
+            (meta_dir / 'bad_video.json').write_text('{"title": "missing id"}', encoding='utf-8')
+            errors = []
+            with mock.patch.object(Config, 'META_DIR', str(meta_dir)), \
+                    mock.patch.object(YTDL.Logger, 'report_error', side_effect=['ERR-PEND-1', 'ERR-META-1']):
+                result = YTDLManager.run_batch(error_callback=errors.append)
+            self.assertEqual(result.failed, 2)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any('ERR-PEND-1' in e for e in errors))
+            self.assertTrue(any('ERR-META-1' in e for e in errors))
+
+    def test_ensure_component_with_updater_uses_env_and_avoids_duplicate_reports(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
+            updater = Path(temp) / 'self_update.py'
+            updater.write_text('COOPERATIVE_CANCEL_SUPPORTED = True\n', encoding='utf-8')
+
+            with mock.patch.object(Config, '_APP_DIR', temp), \
+                    mock.patch.object(SubprocessRunner, 'run', return_value=(1, 'timed out without id')) as run, \
+                    mock.patch.object(YTDL.Logger, 'report_error', return_value='ERR-COMP-1') as report:
+                status = mock.Mock(return_value=(False, 'missing'))
+                self.assertFalse(YTDLManager._ensure_component_with_updater(
+                    status, '--ensure-deno', 'ready', 'Deno', 'Deno', 'not ready: %s', 'repair failed: %s'
+                ))
+            self.assertNotIn(Config.DISCORD_REPORT_ENDPOINT, run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs['extra_env'], {'YTDL_DISCORD_REPORT_ENDPOINT': Config.DISCORD_REPORT_ENDPOINT})
+            report.assert_called_once()
+            self.assertEqual(report.call_args.kwargs['ctx'].operation, 'Repair Deno')
+
+            with mock.patch.object(Config, '_APP_DIR', temp), \
+                    mock.patch.object(SubprocessRunner, 'run', return_value=(1, '[ERROR] UPD-20261218-000001-ABCDEF | Deno update')), \
+                    mock.patch.object(YTDL.Logger, 'report_error') as report:
+                status = mock.Mock(return_value=(False, 'missing'))
+                self.assertFalse(YTDLManager._ensure_component_with_updater(
+                    status, '--ensure-deno', 'ready', 'Deno', 'Deno', 'not ready: %s', 'repair failed: %s'
+                ))
+            report.assert_not_called()
+
+            with mock.patch.object(Config, '_APP_DIR', temp), \
+                    mock.patch.object(SubprocessRunner, 'run', return_value=(0, 'ok')), \
+                    mock.patch.object(YTDL.Logger, 'report_error', return_value='ERR-VERIFY-1') as report:
+                status = mock.Mock(side_effect=[(False, 'missing'), (False, 'version mismatch')])
+                self.assertFalse(YTDLManager._ensure_component_with_updater(
+                    status, '--ensure-deno', 'ready', 'Deno', 'Deno', 'not ready: %s', 'repair failed: %s'
+                ))
+            report.assert_called_once()
+            self.assertEqual(report.call_args.kwargs['ctx'].operation, 'Verify Deno')
 
 
 if __name__ == "__main__":

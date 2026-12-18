@@ -22,10 +22,20 @@ from zipfile import ZipFile
 from typing import Optional
 
 MAX_DIAGNOSTIC_BYTES = 8 * 1024 * 1024
+DISCORD_CONTENT_LIMIT = 1900
+DISCORD_TIMEOUT = (5, 30)
 DEFAULT_DISCORD_REPORT_ENDPOINT = "https://webhook.ymin.io/discord"
 COOPERATIVE_CANCEL_SUPPORTED = True
 _CANCEL_EVENT = threading.Event()
 _COMMIT_EVENT = threading.Event()
+
+_WINDOWS_USER_PATH_RE = re.compile(r'(?i)([a-z]:[\\/]+Users[\\/]+)([^\\/\s"\'<>|:\r\n]+)')
+_UNIX_USER_PATH_RE = re.compile(r'(?<![\w])(/(?:Users|home)/)([^/\s"\'<>|:\r\n]+)')
+_URL_CREDENTIALS_RE = re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@"\'<>]+):([^/\s@"\'<>]+)@')
+_SENSITIVE_HEADER_RE = re.compile(r'(?im)^(\s*(?:(?:proxy-)?authorization|cookie|set-cookie)\s*:\s*).+$')
+_DISCORD_WEBHOOK_RE = re.compile(
+    r'https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s"\'<>]+'
+)
 
 
 class _UpdateCancelled(InterruptedError):
@@ -116,46 +126,215 @@ def _http_get_with_retry(url, max_retries=3, **kwargs):
                 _check_cancelled()
     raise last_exc
 
-def report_error_updater(message: str, discord_endpoint: str, operation: str = "Self-update") -> str:
+def _redact_sensitive_text(text: str) -> str:
+    """Mask local user profile paths, URL credentials, and auth headers."""
+    if not text:
+        return ""
+    redacted = _WINDOWS_USER_PATH_RE.sub(r'\1<USER>', str(text))
+    redacted = _UNIX_USER_PATH_RE.sub(r'\1<USER>', redacted)
+    user_home = os.path.expanduser("~")
+    if user_home and user_home not in {"/", "~"}:
+        variants = {user_home, user_home.replace("\\", "/")}
+        for variant in sorted(variants, key=len, reverse=True):
+            if variant and variant not in {"/", "~"}:
+                redacted = redacted.replace(variant, "<USER_HOME>")
+    redacted = _URL_CREDENTIALS_RE.sub(r'\1<REDACTED>:<REDACTED>@', redacted)
+    redacted = _SENSITIVE_HEADER_RE.sub(r'\1<REDACTED>', redacted)
+    redacted = _DISCORD_WEBHOOK_RE.sub('<DISCORD_WEBHOOK_REDACTED>', redacted)
+    return redacted
+
+
+def _utf8_safe_diagnostic_bytes(text: str) -> bytes:
+    """Keep diagnostic bytes within the attachment limit on UTF-8 boundaries."""
+    content_bytes = text.encode("utf-8", errors="replace")
+    if len(content_bytes) <= MAX_DIAGNOSTIC_BYTES:
+        return content_bytes
+    marker = (
+        b"[Diagnostic output exceeded 8 MiB; the beginning was omitted. "
+        b"The remainder below is the most recent output.]\n\n"
+    )
+    tail = content_bytes[-(MAX_DIAGNOSTIC_BYTES - len(marker)):]
+    start = 0
+    while start < len(tail) and (tail[start] & 0xC0) == 0x80:
+        start += 1
+    return marker + tail[start:]
+
+
+def _is_remote_reporting_enabled(discord_endpoint: str, app_dir: Optional[str] = None) -> bool:
+    if not discord_endpoint:
+        return False
+    if os.environ.get("YTDL_DISABLE_ERROR_REPORTING", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    if os.environ.get("YTDL_FORCE_ERROR_REPORTING", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    base_dir = os.path.abspath(app_dir) if app_dir else os.path.dirname(os.path.abspath(__file__))
+    if os.path.exists(os.path.join(base_dir, ".gitignore")):
+        return False
+    return True
+
+
+def _updater_message_fits_inline(error_id: str, operation: str, environment: str, summary: str) -> bool:
+    header = "\n".join([
+        f"🚨 **YTDL Updater Error** `{error_id}`",
+        f"**Operation:** {operation}",
+        f"**Environment:** {environment}",
+    ])
+    safe_summary = (summary or "").replace("```", "``\u200b`").strip()
+    return len(f"{header}\n**Error:**\n```\n{safe_summary}\n```") <= DISCORD_CONTENT_LIMIT
+
+
+def _format_updater_discord_content(
+    error_id: str,
+    operation: str,
+    environment: str,
+    summary: str,
+    has_attachment: bool,
+) -> str:
+    header_lines = [
+        f"🚨 **YTDL Updater Error** `{error_id}`",
+        f"**Operation:** {operation}",
+        f"**Environment:** {environment}",
+    ]
+    if has_attachment:
+        header_lines.append("**Diagnostic:** attached `updater_error.txt`")
+    header_text = "\n".join(header_lines)
+    safe_summary = (summary or "").replace("```", "``\u200b`").strip()
+    prefix = f"{header_text}\n**Error:**\n```\n"
+    closing = "\n```"
+    full = f"{prefix}{safe_summary}{closing}"
+    if len(full) <= DISCORD_CONTENT_LIMIT:
+        return full
+
+    if has_attachment:
+        truncation_suffix = "\n```\n…訊息過長，完整內容請見附加的診斷檔。"
+    else:
+        truncation_suffix = "\n```\n…訊息過長，已截斷。"
+
+    max_header_len = DISCORD_CONTENT_LIMIT - 120 - len("\n**Error:**\n```\n") - len(truncation_suffix)
+    trimmed_header = header_text
+    if max_header_len > 0 and len(trimmed_header) > max_header_len:
+        trimmed_header = trimmed_header[:max(0, max_header_len - 1)] + "…"
+    prefix = f"{trimmed_header}\n**Error:**\n```\n"
+    available = DISCORD_CONTENT_LIMIT - len(prefix) - len(truncation_suffix)
+    if available <= 0:
+        return (prefix + truncation_suffix)[:DISCORD_CONTENT_LIMIT]
+    return f"{prefix}{safe_summary[:available]}{truncation_suffix}"
+
+
+def _safe_wait_for_exit(error_message: Optional[str] = None, error_id: Optional[str] = None) -> None:
+    if sys.stdin is not None and not getattr(sys.stdin, "closed", False):
+        try:
+            input("Press ENTER to exit.")
+            return
+        except (EOFError, RuntimeError):
+            return
+    if error_message:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                detail = error_message
+                if error_id:
+                    detail = f"{error_message}\n\n錯誤代碼 | Error ID: {error_id}"
+                messagebox.showerror("YTDL Updater Error", detail, parent=root)
+            finally:
+                root.destroy()
+        except Exception:
+            pass
+
+
+def _resolve_discord_endpoint(cli_value: Optional[str]) -> str:
+    if cli_value is not None:
+        return cli_value
+    return os.environ.get("YTDL_DISCORD_REPORT_ENDPOINT", DEFAULT_DISCORD_REPORT_ENDPOINT)
+
+
+def report_error_updater(
+    message: str,
+    discord_endpoint: str,
+    operation: str = "Self-update",
+    *,
+    diagnostic_text: Optional[str] = None,
+    app_version: Optional[str] = None,
+    app_dir: Optional[str] = None,
+) -> str:
     """
     Report an updater failure with an ID that is shared by its console output,
     local output, and Discord relay notification.
     """
     error_id = f"UPD-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6].upper()}"
-    environment = f"OS: {platform.system()} {platform.release()}"
+    os_version = platform.version()
+    os_part = f"{platform.system()} {platform.release()}"
+    if os_version:
+        os_part += f" ({os_version})"
+    env_parts = [f"OS: {os_part}", f"Python: {platform.python_version()}"]
+    if app_version:
+        env_parts.append(f"App version: {app_version}")
+    target_tag = os.environ.get("YTDL_UPDATE_TAG")
+    if target_tag:
+        env_parts.append(f"Target tag: {target_tag}")
+    environment = " | ".join(env_parts)
 
-    print(
-        f"[ERROR] {error_id} | {operation}\n{environment}\n{message}",
-        file=sys.stderr,
-    )
-    
-    if discord_endpoint:
+    local_output = f"[ERROR] {error_id} | {operation}\n{environment}\n{message}"
+    if diagnostic_text and diagnostic_text != message:
+        local_output += f"\n{diagnostic_text}"
+    print(local_output, file=sys.stderr)
+
+    if _is_remote_reporting_enabled(discord_endpoint, app_dir=app_dir):
         try:
-            diagnostic_bytes = message.encode("utf-8")
-            if len(diagnostic_bytes) > MAX_DIAGNOSTIC_BYTES:
-                marker = (
-                    b"[Diagnostic output exceeded 8 MiB; the beginning was omitted. "
-                    b"The remainder below is the most recent output.]\n\n"
-                )
-                diagnostic_bytes = marker + diagnostic_bytes[-(MAX_DIAGNOSTIC_BYTES - len(marker)):]
-            content = (
-                f"🚨 **YTDL Updater Error** `{error_id}`\n"
-                f"**Operation:** {operation}\n"
-                f"**Environment:** {environment}\n"
-                "**Diagnostic:** attached `updater_error.txt`\n"
-                f"**Error:**\n```\n{message}\n```"
+            redacted_message = _redact_sensitive_text(message)
+            redacted_operation = _redact_sensitive_text(operation)
+            raw_diagnostic = diagnostic_text if diagnostic_text is not None else None
+            if raw_diagnostic is None and not _updater_message_fits_inline(
+                error_id, redacted_operation, environment, redacted_message
+            ):
+                raw_diagnostic = message
+            redacted_diagnostic = _redact_sensitive_text(raw_diagnostic) if raw_diagnostic else None
+            has_attachment = bool(redacted_diagnostic)
+            content = _format_updater_discord_content(
+                error_id,
+                redacted_operation,
+                environment,
+                redacted_message,
+                has_attachment=has_attachment,
             )
-            content_limit = 1900
-            if len(content) > content_limit:
-                suffix = "\n…訊息過長，完整內容請見附加的診斷檔。"
-                content = content[:content_limit - len(suffix)] + suffix
-            response = requests.post(
-                discord_endpoint,
-                data={"payload_json": json.dumps({"content": content})},
-                files={"file": ("updater_error.txt", io.BytesIO(diagnostic_bytes), "text/plain")},
-                timeout=10,
-            )
-            response.raise_for_status()
+            payload = {
+                "content": content,
+                "allowed_mentions": {"parse": []},
+            }
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                if has_attachment:
+                    diagnostic_bytes = _utf8_safe_diagnostic_bytes(redacted_diagnostic)
+                    response = requests.post(
+                        discord_endpoint,
+                        data={"payload_json": json.dumps(payload)},
+                        files={"file": ("updater_error.txt", io.BytesIO(diagnostic_bytes), "text/plain; charset=utf-8")},
+                        timeout=DISCORD_TIMEOUT,
+                    )
+                else:
+                    response = requests.post(
+                        discord_endpoint,
+                        json=payload,
+                        timeout=DISCORD_TIMEOUT,
+                    )
+                status_code = getattr(response, "status_code", None)
+                if status_code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
+                    delay = 1.0
+                    if status_code == 429:
+                        headers = getattr(response, "headers", None) or {}
+                        retry_after = headers.get("Retry-After") if hasattr(headers, "get") else None
+                        if retry_after is not None:
+                            try:
+                                delay = min(5.0, max(0.0, float(retry_after)))
+                            except (TypeError, ValueError):
+                                delay = 1.0
+                    time.sleep(delay)
+                    continue
+                response.raise_for_status()
+                break
         except Exception as e:
             print(f"[CRITICAL] {error_id} | Failed to send updater error report to Discord relay: {e}", file=sys.stderr)
 
@@ -235,6 +414,8 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                 "FFMPEG_MIN_BUILD_DATE must be an eight-digit YYYYMMDD value in YTDL.py.",
                 discord_endpoint,
                 "FFmpeg update",
+                app_version=getattr(YTDL_module, "__version__", None),
+                app_dir=_config_value(YTDL_module, "_APP_DIR"),
             )
             return False
         try:
@@ -244,6 +425,8 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                 "FFMPEG_MIN_BUILD_DATE must contain a valid calendar date in YTDL.py.",
                 discord_endpoint,
                 "FFmpeg update",
+                app_version=getattr(YTDL_module, "__version__", None),
+                app_dir=_config_value(YTDL_module, "_APP_DIR"),
             )
             return False
         minimum_build_date_value = int(configured_minimum)
@@ -369,7 +552,9 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
         print("FFmpeg repair cancelled.")
         return False
     except BaseException as error:
-        error_message = f"FFmpeg update failed: {error}\n{traceback.format_exc()}"
+        is_user_interrupt = isinstance(error, (KeyboardInterrupt, SystemExit))
+        error_message = f"FFmpeg update failed: {error}"
+        rollback_errors = []
         if backup_dir:
             rollback_errors = _rollback_replaced_files(
                 target_dir, backup_dir, replaced_files, original_files,
@@ -380,7 +565,15 @@ def update_ffmpeg(YTDL_module, discord_endpoint: str, minimum_build_date: str = 
                     f"\nRollback failed: {'; '.join(rollback_errors)}"
                     f"\nOriginal binaries are retained in {backup_dir}."
                 )
-        report_error_updater(error_message, discord_endpoint, "FFmpeg update")
+        if not is_user_interrupt or rollback_errors:
+            report_error_updater(
+                error_message,
+                discord_endpoint,
+                "FFmpeg update",
+                diagnostic_text=f"{error_message}\n{traceback.format_exc()}",
+                app_version=getattr(YTDL_module, "__version__", None),
+                app_dir=_config_value(YTDL_module, "_APP_DIR") or target_dir,
+            )
         if not isinstance(error, Exception):
             raise
         return False
@@ -430,13 +623,18 @@ def ensure_portable_deno(YTDL_module, discord_endpoint: str) -> Optional[str]:
     """Install the pinned Deno executable next to yt-dlp without touching PATH."""
     deno_version = _config_value(YTDL_module, "DENO_VERSION")
     if not deno_version:
-        report_error_updater("DENO_VERSION not found in YTDL.py.", discord_endpoint, "Deno update")
-        return None
-    if platform.system() != "Windows":
         report_error_updater(
-            f"Portable Deno auto-installation is only supported on Windows. Your OS: {platform.system()}",
+            "DENO_VERSION not found in YTDL.py.",
             discord_endpoint,
             "Deno update",
+            app_version=getattr(YTDL_module, "__version__", None),
+            app_dir=_config_value(YTDL_module, "_APP_DIR"),
+        )
+        return None
+    if platform.system() != "Windows":
+        print(
+            f"[WARNING] Portable Deno auto-installation is only supported on Windows. Your OS: {platform.system()}",
+            file=sys.stderr,
         )
         return None
 
@@ -475,11 +673,15 @@ def ensure_portable_deno(YTDL_module, discord_endpoint: str) -> Optional[str]:
     except _UpdateCancelled:
         print("Deno repair cancelled.")
         return None
-    except Exception:
+    except Exception as error:
+        summary = f"Failed to download and install portable Deno: {error}"
         report_error_updater(
-            f"Failed to download and install portable Deno.\n{traceback.format_exc()}",
+            summary,
             discord_endpoint,
             "Deno update",
+            diagnostic_text=f"{summary}\n{traceback.format_exc()}",
+            app_version=getattr(YTDL_module, "__version__", None),
+            app_dir=_config_value(YTDL_module, "_APP_DIR") or target_dir,
         )
         return None
     finally:
@@ -588,7 +790,11 @@ def program_files_update(discord_endpoint: str, app_dir: str):
     """Validate a release in a staging directory before replacing app files."""
     app_dir = os.path.abspath(app_dir)
     if not os.path.isdir(app_dir):
-        report_error_updater(f"Application directory does not exist: {app_dir}", discord_endpoint)
+        report_error_updater(
+            f"Application directory does not exist: {app_dir}",
+            discord_endpoint,
+            app_dir=app_dir,
+        )
         return False
     api_url = "https://api.github.com/repos/minhung1126/YTDL"
     stage_dir = None
@@ -666,7 +872,9 @@ def program_files_update(discord_endpoint: str, app_dir: str):
         update_ffmpeg(YTDL, discord_endpoint)
         discard_backup = True
     except BaseException as error:
-        error_message = f"Failed to install or initialize program files.\n{traceback.format_exc()}"
+        is_user_interrupt = isinstance(error, (KeyboardInterrupt, SystemExit))
+        error_message = f"Failed to install or initialize program files: {error}"
+        rollback_errors = []
         if backup_dir:
             rollback_errors = _rollback_replaced_files(
                 app_dir, backup_dir, replaced_files, original_files,
@@ -677,7 +885,13 @@ def program_files_update(discord_endpoint: str, app_dir: str):
                     f"\nRollback failed: {'; '.join(rollback_errors)}"
                     f"\nOriginal program files are retained in {backup_dir}."
                 )
-        report_error_updater(error_message, discord_endpoint)
+        if not is_user_interrupt or rollback_errors:
+            report_error_updater(
+                error_message,
+                discord_endpoint,
+                diagnostic_text=f"{error_message}\n{traceback.format_exc()}",
+                app_dir=app_dir,
+            )
         if not isinstance(error, Exception):
             raise
         return False
@@ -712,14 +926,15 @@ def program_files_update(discord_endpoint: str, app_dir: str):
 def main():
     _start_cancellation_listener()
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-ffmpeg":
-        discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
+        discord_endpoint = _resolve_discord_endpoint(sys.argv[2] if len(sys.argv) > 2 else None)
         try:
             import YTDL
-        except Exception:
+        except Exception as error:
             report_error_updater(
-                f"Failed to import YTDL.py for FFmpeg repair.\n{traceback.format_exc()}",
+                f"Failed to import YTDL.py for FFmpeg repair: {error}",
                 discord_endpoint,
                 "FFmpeg update",
+                diagnostic_text=traceback.format_exc(),
             )
             sys.exit(1)
         succeeded = update_ffmpeg(YTDL, discord_endpoint)
@@ -728,14 +943,15 @@ def main():
         sys.exit(0 if succeeded else 1)
 
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-deno":
-        discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
+        discord_endpoint = _resolve_discord_endpoint(sys.argv[2] if len(sys.argv) > 2 else None)
         try:
             import YTDL
-        except Exception:
+        except Exception as error:
             report_error_updater(
-                f"Failed to import YTDL.py for Deno setup.\n{traceback.format_exc()}",
+                f"Failed to import YTDL.py for Deno setup: {error}",
                 discord_endpoint,
                 "Deno update",
+                diagnostic_text=traceback.format_exc(),
             )
             sys.exit(1)
         succeeded = bool(ensure_portable_deno(YTDL, discord_endpoint))
@@ -744,17 +960,38 @@ def main():
         sys.exit(0 if succeeded else 1)
 
     caller_script_path = sys.argv[1] if len(sys.argv) > 1 else None
-    discord_endpoint = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DISCORD_REPORT_ENDPOINT
-    app_dir = sys.argv[3] if len(sys.argv) > 3 else os.path.dirname(
-        os.path.abspath(caller_script_path or __file__)
-    )
-    launch_cwd = sys.argv[4] if len(sys.argv) > 4 else app_dir
+    extra_args = sys.argv[2:]
+    if "--app-dir" in extra_args or "--launch-cwd" in extra_args:
+        discord_endpoint = _resolve_discord_endpoint(None)
+        app_dir = None
+        launch_cwd = None
+        idx = 0
+        while idx < len(extra_args):
+            arg = extra_args[idx]
+            if arg == "--app-dir" and idx + 1 < len(extra_args):
+                app_dir = extra_args[idx + 1]
+                idx += 2
+            elif arg == "--launch-cwd" and idx + 1 < len(extra_args):
+                launch_cwd = extra_args[idx + 1]
+                idx += 2
+            else:
+                idx += 1
+        if not app_dir:
+            app_dir = os.path.dirname(os.path.abspath(caller_script_path or __file__))
+        if not launch_cwd:
+            launch_cwd = app_dir
+    else:
+        discord_endpoint = _resolve_discord_endpoint(sys.argv[2] if len(sys.argv) > 2 else None)
+        app_dir = sys.argv[3] if len(sys.argv) > 3 else os.path.dirname(
+            os.path.abspath(caller_script_path or __file__)
+        )
+        launch_cwd = sys.argv[4] if len(sys.argv) > 4 else app_dir
 
     update_succeeded = program_files_update(discord_endpoint, app_dir)
 
     if not update_succeeded:
         print("Update failed. The application will not be restarted.")
-        input("Press ENTER to exit.")
+        _safe_wait_for_exit("程式更新失敗，無法重新啟動應用程式。 | Update failed. The application will not be restarted.")
         sys.exit(1)
 
     print("Update complete. Restarting application...")
@@ -765,14 +1002,19 @@ def main():
             restart_env["PYTHONDONTWRITEBYTECODE"] = "1"
             subprocess.Popen([sys.executable, "-B", caller_script_path], cwd=restart_cwd, env=restart_env)
             sys.exit(0)
-        except Exception:
-            error_message = f"Failed to restart the application at {caller_script_path}.\n{traceback.format_exc()}"
-            report_error_updater(error_message, discord_endpoint)
-            input("Press ENTER to exit.")
+        except Exception as error:
+            error_message = f"Failed to restart the application at {caller_script_path}: {error}"
+            error_id = report_error_updater(
+                error_message,
+                discord_endpoint,
+                diagnostic_text=f"{error_message}\n{traceback.format_exc()}",
+                app_dir=app_dir,
+            )
+            _safe_wait_for_exit(f"無法重新啟動應用程式：{caller_script_path}", error_id)
     else:
         error_message = f"Could not restart application: Invalid path provided ('{caller_script_path}')."
-        report_error_updater(error_message, discord_endpoint)
-        input("Press ENTER to exit.")
+        error_id = report_error_updater(error_message, discord_endpoint, app_dir=app_dir)
+        _safe_wait_for_exit(f"無法重新啟動應用程式：路徑無效 ('{caller_script_path}')。", error_id)
 
 if __name__ == "__main__":
     main()

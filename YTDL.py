@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from collections import deque
 
 # --- App Versioning ---
-__version__ = "v2026.10.13.02"
+__version__ = "v2026.12.18.01"
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gitignore')):
     __version__ = "dev"
 # ----------------------
@@ -392,6 +392,31 @@ class PremiumRequiredError(DownloadError):
     report = False
     reason_title_zh_tw = "此為會員專屬影片，無法下載"
 
+class GeoRestrictedError(DownloadError):
+    """Raised when video is blocked in the user's region."""
+    report = False
+    reason_title_zh_tw = "此影片在您所在的地區無法觀看"
+
+class LiveEventNotStartedError(DownloadError):
+    """Raised when a live stream or premiere has not started yet."""
+    report = False
+    reason_title_zh_tw = "直播或首播尚未開始，無法下載"
+
+class BotCheckError(DownloadError):
+    """Raised when YouTube demands sign-in/anti-bot verification."""
+    report = False
+    reason_title_zh_tw = "YouTube 要求登入驗證（反機器人檢查），無法直接下載"
+
+class NetworkDownloadError(DownloadError):
+    """Raised when a transient network or rate-limit failure occurs."""
+    report = False
+    reason_title_zh_tw = "網路連線異常或遭到來源限流，請稍後再試"
+
+class StorageSpaceError(DownloadError):
+    """Raised when the destination volume has insufficient disk space."""
+    report = False
+    reason_title_zh_tw = "磁碟空間不足，無法完成下載"
+
 class MetadataError(YTDLError):
     """Raised when metadata file operations fail."""
     reason_title_zh_tw = "讀取或寫入影片資訊操作失敗"
@@ -408,6 +433,11 @@ class UpdateError(YTDLError):
 class SubprocessError(YTDLError):
     """Raised when a subprocess execution fails unexpectedly."""
     reason_title_zh_tw = "外部程式執行失敗"
+
+class ExecutableNotFoundError(SubprocessError):
+    """Raised when a required external binary cannot be located."""
+    report = False
+    reason_title_zh_tw = "找不到必要的外部程式，請確認已安裝並加入 PATH"
 
 class DownloadQueueLock:
     """A process-wide Windows mutex for the queue owned by one app directory."""
@@ -468,6 +498,23 @@ class BatchResult:
 class Logger:
     DISCORD_CONTENT_LIMIT = 1900
     MAX_DIAGNOSTIC_BYTES = 8 * 1024 * 1024
+    DISCORD_TIMEOUT = (5, 30)
+    REPORT_DEDUP_WINDOW_SECONDS = 300.0
+    REPORT_RATE_WINDOW_SECONDS = 60.0
+    MAX_REPORTS_PER_WINDOW = 5
+
+    _dispatch_lock = threading.Lock()
+    _recent_signatures: Dict[Tuple[str, str, str], float] = {}
+    _sent_timestamps: deque = deque()
+    _pending_threads: List[threading.Thread] = []
+
+    _WINDOWS_USER_PATH_RE = re.compile(r'(?i)([a-z]:[\\/]+Users[\\/]+)([^\\/\s"\'<>|:\r\n]+)')
+    _UNIX_USER_PATH_RE = re.compile(r'(?<![\w])(/(?:Users|home)/)([^/\s"\'<>|:\r\n]+)')
+    _URL_CREDENTIALS_RE = re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@"\'<>]+):([^/\s@"\'<>]+)@')
+    _SENSITIVE_HEADER_RE = re.compile(r'(?im)^(\s*(?:(?:proxy-)?authorization|cookie|set-cookie)\s*:\s*).+$')
+    _DISCORD_WEBHOOK_RE = re.compile(
+        r'https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s"\'<>]+'
+    )
 
     @staticmethod
     def setup():
@@ -490,11 +537,17 @@ class Logger:
             console_handler = logging.StreamHandler(console_stream)
             console_handler.setFormatter(log_formatter)
             logger.addHandler(console_handler)
+        else:
+            logger.addHandler(logging.NullHandler())
 
     @staticmethod
     def _get_system_info() -> str:
         """Return diagnostic details that do not identify the user's machine."""
-        return f"OS: {platform.system()} {platform.release()} | App version: {__version__}"
+        os_version = platform.version()
+        os_part = f"{platform.system()} {platform.release()}"
+        if os_version:
+            os_part += f" ({os_version})"
+        return f"OS: {os_part} | Python: {platform.python_version()} | App version: {__version__}"
 
     @staticmethod
     def _new_error_id() -> str:
@@ -502,42 +555,155 @@ class Logger:
         return f"ERR-{timestamp}-{uuid4().hex[:6].upper()}"
 
     @staticmethod
-    def _truncate_for_discord(value: str) -> str:
-        if len(value) <= Logger.DISCORD_CONTENT_LIMIT:
-            return value
-        suffix = "\n…訊息過長，完整內容請見附加的診斷檔。"
-        return value[:Logger.DISCORD_CONTENT_LIMIT - len(suffix)] + suffix
+    def reset_report_state() -> None:
+        """Reset remote deduplication, rate-limit, and async dispatch state."""
+        with Logger._dispatch_lock:
+            Logger._recent_signatures.clear()
+            Logger._sent_timestamps.clear()
+            Logger._pending_threads.clear()
+
+    @staticmethod
+    def flush_reports(timeout: float = 3.0) -> None:
+        """Wait briefly for queued background Discord error reports to finish."""
+        with Logger._dispatch_lock:
+            threads = [thread for thread in Logger._pending_threads if thread.is_alive()]
+        deadline = time.monotonic() + max(0.0, timeout)
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+        with Logger._dispatch_lock:
+            Logger._pending_threads = [thread for thread in Logger._pending_threads if thread.is_alive()]
+
+    @staticmethod
+    def _is_remote_reporting_enabled() -> bool:
+        if os.environ.get("YTDL_DISABLE_ERROR_REPORTING", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return False
+        force_reporting = os.environ.get("YTDL_FORCE_ERROR_REPORTING", "").strip().lower() in {"1", "true", "yes", "on"}
+        if __version__ == "dev" and not force_reporting:
+            return False
+        return bool(Config.DISCORD_REPORT_ENDPOINT)
+
+    @staticmethod
+    def _redact_sensitive_text(text: str) -> str:
+        """Mask local user profile paths, URL credentials, and auth headers."""
+        if not text:
+            return ""
+        redacted = Logger._WINDOWS_USER_PATH_RE.sub(r'\1<USER>', str(text))
+        redacted = Logger._UNIX_USER_PATH_RE.sub(r'\1<USER>', redacted)
+        user_home = os.path.expanduser("~")
+        if user_home and user_home not in {"/", "~"}:
+            variants = {user_home, user_home.replace("\\", "/")}
+            for variant in sorted(variants, key=len, reverse=True):
+                if variant and variant not in {"/", "~"}:
+                    redacted = redacted.replace(variant, "<USER_HOME>")
+        redacted = Logger._URL_CREDENTIALS_RE.sub(r'\1<REDACTED>:<REDACTED>@', redacted)
+        redacted = Logger._SENSITIVE_HEADER_RE.sub(r'\1<REDACTED>', redacted)
+        redacted = Logger._DISCORD_WEBHOOK_RE.sub('<DISCORD_WEBHOOK_REDACTED>', redacted)
+        return redacted
+
+    @staticmethod
+    def _format_discord_content(header_text: str, message: str, has_attachment: bool) -> str:
+        """Place metadata ahead of the error body and keep code fences balanced."""
+        safe_message = (message or "").replace("```", "``\u200b`").strip()
+        prefix = f"{header_text}\n**Error:**\n```\n"
+        closing = "\n```"
+        full = f"{prefix}{safe_message}{closing}"
+        if len(full) <= Logger.DISCORD_CONTENT_LIMIT:
+            return full
+
+        if has_attachment:
+            truncation_suffix = "\n```\n…訊息過長，完整內容請見附加的診斷檔。"
+        else:
+            truncation_suffix = "\n```\n…訊息過長，已截斷。"
+
+        max_header_len = Logger.DISCORD_CONTENT_LIMIT - 120 - len("\n**Error:**\n```\n") - len(truncation_suffix)
+        trimmed_header = header_text
+        if max_header_len > 0 and len(trimmed_header) > max_header_len:
+            trimmed_header = trimmed_header[:max(0, max_header_len - 1)] + "…"
+        prefix = f"{trimmed_header}\n**Error:**\n```\n"
+        available = Logger.DISCORD_CONTENT_LIMIT - len(prefix) - len(truncation_suffix)
+        if available <= 0:
+            return (prefix + truncation_suffix)[:Logger.DISCORD_CONTENT_LIMIT]
+        return f"{prefix}{safe_message[:available]}{truncation_suffix}"
 
     @staticmethod
     def _diagnostic_attachment(log_content: str) -> io.BytesIO:
-        """Keep an upload within the original Discord attachment limit."""
-        content_bytes = log_content.encode("utf-8")
+        """Keep an upload within the original Discord attachment limit on UTF-8 boundaries."""
+        content_bytes = log_content.encode("utf-8", errors="replace")
         if len(content_bytes) <= Logger.MAX_DIAGNOSTIC_BYTES:
             return io.BytesIO(content_bytes)
         marker = (
             b"[Diagnostic output exceeded 8 MiB; the beginning was omitted. "
             b"The remainder below is the most recent output.]\n\n"
         )
-        return io.BytesIO(marker + content_bytes[-(Logger.MAX_DIAGNOSTIC_BYTES - len(marker)):])
+        tail = content_bytes[-(Logger.MAX_DIAGNOSTIC_BYTES - len(marker)):]
+        start = 0
+        while start < len(tail) and (tail[start] & 0xC0) == 0x80:
+            start += 1
+        return io.BytesIO(marker + tail[start:])
+
+    @staticmethod
+    def _should_throttle_remote_report(operation: str, error_type: str, message: str) -> bool:
+        now = time.monotonic()
+        normalized_msg = " ".join(str(message).split())[:200]
+        signature = (operation or "", error_type or "", normalized_msg)
+        with Logger._dispatch_lock:
+            expired = [
+                sig for sig, seen_at in Logger._recent_signatures.items()
+                if now - seen_at >= Logger.REPORT_DEDUP_WINDOW_SECONDS
+            ]
+            for sig in expired:
+                del Logger._recent_signatures[sig]
+            while Logger._sent_timestamps and now - Logger._sent_timestamps[0] >= Logger.REPORT_RATE_WINDOW_SECONDS:
+                Logger._sent_timestamps.popleft()
+            if signature in Logger._recent_signatures or len(Logger._sent_timestamps) >= Logger.MAX_REPORTS_PER_WINDOW:
+                return True
+            Logger._recent_signatures[signature] = now
+            Logger._sent_timestamps.append(now)
+            return False
 
     @staticmethod
     def _send_discord_report(payload: dict, log_content: Optional[str], log_label: Optional[str]):
         """Forward the original Discord JSON or multipart request through the relay."""
-        if log_content:
-            log_filename = f"{log_label.replace(' ', '_').lower()}.txt"
-            log_stream = Logger._diagnostic_attachment(log_content)
-            response = requests.post(
-                Config.DISCORD_REPORT_ENDPOINT,
-                data={"payload_json": json.dumps(payload)},
-                files={"file": (log_filename, log_stream, "text/plain")},
-                timeout=10,
-            )
-        else:
-            response = requests.post(Config.DISCORD_REPORT_ENDPOINT, json=payload, timeout=10)
-        response.raise_for_status()
+        payload_to_send = dict(payload)
+        payload_to_send.setdefault("allowed_mentions", {"parse": []})
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            if log_content:
+                log_filename = f"{log_label.replace(' ', '_').lower()}.txt"
+                log_stream = Logger._diagnostic_attachment(log_content)
+                response = requests.post(
+                    Config.DISCORD_REPORT_ENDPOINT,
+                    data={"payload_json": json.dumps(payload_to_send)},
+                    files={"file": (log_filename, log_stream, "text/plain; charset=utf-8")},
+                    timeout=Logger.DISCORD_TIMEOUT,
+                )
+            else:
+                response = requests.post(
+                    Config.DISCORD_REPORT_ENDPOINT,
+                    json=payload_to_send,
+                    timeout=Logger.DISCORD_TIMEOUT,
+                )
+            status_code = getattr(response, "status_code", None)
+            if status_code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
+                delay = 1.0
+                if status_code == 429:
+                    headers = getattr(response, "headers", None) or {}
+                    retry_after = headers.get("Retry-After") if hasattr(headers, "get") else None
+                    if retry_after is not None:
+                        try:
+                            delay = min(5.0, max(0.0, float(retry_after)))
+                        except (TypeError, ValueError):
+                            delay = 1.0
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            return
 
     @staticmethod
-    def report_error(message: str, ctx: Optional[ErrorContext] = None) -> str:
+    def report_error(message: str, ctx: Optional[ErrorContext] = None, *, sync: bool = False) -> str:
         """Log an error and return a short ID that links UI and Discord."""
         if ctx is None:
             ctx = ErrorContext()
@@ -550,15 +716,13 @@ class Logger:
         log_content = None
         log_label = None
         if ctx.log_output:
-            log_content = re.sub(r'```(.*?)\n|```', '', ctx.log_output, flags=re.DOTALL)
+            log_content = ctx.log_output
             log_label = "Terminal Log"
         elif ctx.traceback_str:
             log_content = ctx.traceback_str
             log_label = "Traceback"
 
-        # Build a concise, actionable summary. Full subprocess output or a
-        # traceback is attached separately so Discord's content limit cannot
-        # hide the useful fields.
+        # Build concise local context
         context_lines = []
         if ctx.operation:
             context_lines.append(f"Operation: {ctx.operation}")
@@ -590,20 +754,74 @@ class Logger:
         if isinstance(ctx.exception, YTDLError) and not ctx.exception.report:
             should_report_discord = False
 
-        if should_report_discord and Config.DISCORD_REPORT_ENDPOINT:
+        if not should_report_discord or not Logger._is_remote_reporting_enabled():
+            return error_id
+
+        if Logger._should_throttle_remote_report(ctx.operation, error_type, message):
+            logging.info("[%s] Suppressed duplicate or rate-limited remote error report (%s).", error_id, error_type)
+            return error_id
+
+        redacted_message = Logger._redact_sensitive_text(message)
+        remote_log_content = log_content
+        remote_log_label = log_label
+
+        remote_context_lines = []
+        if ctx.operation:
+            remote_context_lines.append(f"Operation: {Logger._redact_sensitive_text(ctx.operation)}")
+        if ctx.url:
+            remote_context_lines.append(f"URL: {Logger._redact_sensitive_text(ctx.url)}")
+        if ctx.title:
+            remote_context_lines.append(f"Title: {Logger._redact_sensitive_text(ctx.title)}")
+        for key, value in ctx.extra.items():
+            remote_context_lines.append(f"{Logger._redact_sensitive_text(str(key))}: {Logger._redact_sensitive_text(str(value))}")
+
+        if remote_log_content is None:
+            provisional_header_lines = [
+                f"🚨 **YTDL Error Report** `{error_id}`",
+                f"**Type:** `{error_type}`",
+                f"**Environment:** {computer_info}",
+                *remote_context_lines,
+            ]
+            provisional_header = "\n".join(provisional_header_lines)
+            safe_inline = redacted_message.replace("```", "``\u200b`").strip()
+            if len(f"{provisional_header}\n**Error:**\n```\n{safe_inline}\n```") > Logger.DISCORD_CONTENT_LIMIT:
+                remote_log_content = message
+                remote_log_label = "Error Details"
+
+        if remote_log_label and remote_log_content:
+            insert_at = 1 if ctx.operation else 0
+            remote_context_lines.insert(insert_at, f"Diagnostic: attached {remote_log_label.replace(' ', '_').lower()}.txt")
+
+        redacted_log_content = Logger._redact_sensitive_text(remote_log_content) if remote_log_content else None
+
+        header_lines = [
+            f"🚨 **YTDL Error Report** `{error_id}`",
+            f"**Type:** `{error_type}`",
+            f"**Environment:** {computer_info}",
+            *remote_context_lines,
+        ]
+        header_text = "\n".join(header_lines)
+        payload = {
+            "content": Logger._format_discord_content(
+                header_text, redacted_message, has_attachment=bool(redacted_log_content)
+            ),
+            "allowed_mentions": {"parse": []},
+        }
+
+        def send_task():
             try:
-                final_report = (
-                    f"🚨 **YTDL Error Report** `{error_id}`\n"
-                    f"**Type:** `{error_type}`\n"
-                    f"**Environment:** {computer_info}\n"
-                    f"**Error:**\n```\n{message}\n```\n"
-                    f"{context_message}"
-                )
-                Logger._send_discord_report(
-                    {"content": Logger._truncate_for_discord(final_report)}, log_content, log_label
-                )
+                Logger._send_discord_report(payload, redacted_log_content, remote_log_label)
             except Exception as e:
                 logging.critical("[%s] Failed to send error report to Discord relay: %s", error_id, e)
+
+        if sync:
+            send_task()
+        else:
+            thread = threading.Thread(target=send_task, name=f"ytdl-report-{error_id}", daemon=True)
+            with Logger._dispatch_lock:
+                Logger._pending_threads = [t for t in Logger._pending_threads if t.is_alive()]
+                Logger._pending_threads.append(thread)
+            thread.start()
 
         return error_id
 
@@ -644,6 +862,7 @@ class SubprocessRunner:
         timeout: Optional[float] = None,
         cwd: Optional[str] = None,
         cooperative_cancel: bool = False,
+        extra_env: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str]:
         if context is None:
             context = {}
@@ -654,6 +873,8 @@ class SubprocessRunner:
             # wait on an inherited console input handle.
             child_env = os.environ.copy()
             child_env['PYTHONDONTWRITEBYTECODE'] = '1'
+            if extra_env:
+                child_env.update(extra_env)
             if cooperative_cancel:
                 child_env['YTDL_COOPERATIVE_CANCEL'] = '1'
             process = subprocess.Popen(
@@ -663,7 +884,7 @@ class SubprocessRunner:
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding='utf-8',
-                errors='ignore',
+                errors='replace',
                 bufsize=1,
                 cwd=cwd,
                 env=child_env,
@@ -812,16 +1033,13 @@ class SubprocessRunner:
                     pass
             raise
         except FileNotFoundError:
-            error_msg = f"Executable not found: {args[0] if args else 'N/A'}. Ensure it is installed and in PATH."
-            Logger.report_error(error_msg, ctx=ErrorContext(
-                operation="Run external downloader", exception=SubprocessError(error_msg), extra=context))
+            error_msg = f"ERROR: Executable not found: {args[0] if args else 'N/A'}. Ensure it is installed and in PATH."
+            logging.error("%s", error_msg)
             return -1, error_msg
         except Exception as e:
             if process is not None:
                 SubprocessRunner._terminate_process_tree(process)
-            Logger.report_error(f"An unexpected error occurred during subprocess execution.", ctx=ErrorContext(
-                operation="Run external downloader", traceback_str=traceback.format_exc(), exception=SubprocessError(str(e)), extra=context))
-            return -1, traceback.format_exc()
+            raise SubprocessError(f"Unexpected error during subprocess execution: {e}") from e
 
     @staticmethod
     def extract_yt_dlp_error(log_text: str) -> str:
@@ -1024,6 +1242,7 @@ class Video:
 
     def __init__(self, meta_filepath: str):
         self.meta_filepath = meta_filepath
+        self.error_id: Optional[str] = None
         self.meta = self._read_meta()
         self.is_valid = bool(self.meta)
         
@@ -1048,8 +1267,15 @@ class Video:
                 raise ValueError('Video metadata has no stable video identity.')
             return meta
         except Exception as e:
-            Logger.report_error(f"Failed to read or parse meta file: {self.meta_filepath}", ctx=ErrorContext(
-                traceback_str=traceback.format_exc(), exception=MetadataError(str(e))))
+            self.error_id = Logger.report_error(
+                f"Failed to read or parse meta file: {self.meta_filepath}",
+                ctx=ErrorContext(
+                    operation="Read video metadata",
+                    traceback_str=traceback.format_exc(),
+                    exception=MetadataError(str(e)),
+                    extra={"File": self.meta_filepath},
+                ),
+            )
             return {}
 
     def get_download_args(self) -> list:
@@ -1254,15 +1480,62 @@ class YTDLManager:
         if not log_text:
             return None
 
-        if "Private video" in log_text:
+        ansi_escape = re.compile(r'\x1b\[[0-9;]*m')
+        error_lines = []
+        for line in log_text.splitlines():
+            clean_line = ansi_escape.sub('', line).strip()
+            if clean_line.lower().startswith("error:"):
+                error_lines.append(clean_line.lower())
+        if not error_lines:
+            return None
+
+        error_text = "\n".join(error_lines)
+        if "executable not found:" in error_text:
+            return ExecutableNotFoundError("Required external executable was not found.")
+        if "private video" in error_text or "this video is private" in error_text:
             return PrivateVideoError("Video is private.")
-        if "Video unavailable" in log_text or "404 Not Found" in log_text:
-            return VideoUnavailableError("Video is unavailable or not found.")
-        if "Sign in to confirm your age" in log_text:
+        if "sign in to confirm your age" in error_text or "age-restricted" in error_text:
             return AgeRestrictedError("Video is age-restricted.")
-        if "members-only" in log_text or "join this channel" in log_text:
-            return PremiumRequiredError("Video requires membership.")
-        
+        if "sign in to confirm you're not a bot" in error_text or "sign in to confirm you\u2019re not a bot" in error_text:
+            return BotCheckError("YouTube requested bot verification.")
+        if "members-only" in error_text or "join this channel" in error_text or "this video requires payment" in error_text:
+            return PremiumRequiredError("Video requires membership or payment.")
+        if (
+            "not made this video available in your country" in error_text
+            or "blocked it in your country" in error_text
+            or "geo-restricted" in error_text
+        ):
+            return GeoRestrictedError("Video is geo-restricted.")
+        if "live event will begin" in error_text or "premieres in" in error_text:
+            return LiveEventNotStartedError("Live event or premiere has not started.")
+        if (
+            "video unavailable" in error_text
+            or "404 not found" in error_text
+            or "video has been removed" in error_text
+            or "account associated with this video has been terminated" in error_text
+            or "copyright claim" in error_text
+            or "this video is no longer available" in error_text
+        ):
+            return VideoUnavailableError("Video is unavailable or not found.")
+        if "no space left on device" in error_text or "errno 28" in error_text or "[winerror 112]" in error_text:
+            return StorageSpaceError("Insufficient disk space.")
+        if (
+            "http error 429" in error_text
+            or "too many requests" in error_text
+            or "getaddrinfo failed" in error_text
+            or "failed to resolve" in error_text
+            or "name or service not known" in error_text
+            or "temporary failure in name resolution" in error_text
+            or "timed out" in error_text
+            or "connection reset" in error_text
+            or "connection refused" in error_text
+            or "connection aborted" in error_text
+            or "network is unreachable" in error_text
+            or "nodename nor servname" in error_text
+            or "proxyerror" in error_text
+        ):
+            return NetworkDownloadError("Network error or rate limit encountered.")
+
         return None
 
     @staticmethod
@@ -1285,7 +1558,7 @@ class YTDLManager:
             operation=operation,
             url=url,
             title=title,
-            log_output=f"```\n{full_log}\n```",
+            log_output=full_log,
             exception=exception_to_report,
             extra={"Exit code": str(returncode)},
         ))
@@ -1299,7 +1572,7 @@ class YTDLManager:
         url: str = "",
         title: str = "",
     ) -> str:
-        err_obj = DownloadError(str(exception))
+        err_obj = exception if isinstance(exception, YTDLError) else DownloadError(str(exception))
         error_id = Logger.report_error(message, ctx=ErrorContext(
             operation=operation,
             url=url,
@@ -1438,7 +1711,15 @@ class YTDLManager:
             if cancelled():
                 break
             if error:
-                report_failure(error)
+                error_id = Logger.report_error(
+                    error,
+                    ctx=ErrorContext(
+                        operation="Read pending queue item",
+                        exception=MetadataError(error),
+                        extra={"File": path},
+                    ),
+                )
+                report_failure(f"{MetadataError.reason_title_zh_tw}\n詳細錯誤: {error}\n錯誤代碼: {error_id}")
                 continue
             if progress_callback:
                 progress_callback('metadata', current, len(pending), url)
@@ -1457,7 +1738,10 @@ class YTDLManager:
                 break
             video = Video(path)
             if not video.is_valid:
-                report_failure(f'Invalid video metadata: {os.path.basename(path)}')
+                detail = f"Invalid video metadata: {os.path.basename(path)}"
+                if video.error_id:
+                    detail += f"\n錯誤代碼: {video.error_id}"
+                report_failure(detail)
                 continue
             if progress_callback:
                 progress_callback('download', current, len(paths), video.title)
@@ -1487,8 +1771,14 @@ class YTDLManager:
                 os.rmdir(Config.META_DIR)
                 logging.info("Empty meta directory deleted.")
             except OSError as e:
-                Logger.report_error(f"Error deleting empty meta directory.", ctx=ErrorContext(
-                    exception=MetadataError(str(e)), extra={"Error": str(e)}))
+                Logger.report_error(
+                    f"Error deleting empty meta directory: {e}",
+                    ctx=ErrorContext(
+                        operation="Cleanup meta directory",
+                        traceback_str=traceback.format_exc(),
+                        exception=MetadataError(str(e)),
+                    ),
+                )
 
     @staticmethod
     def update_self(cancel_event=None) -> bool:
@@ -1531,11 +1821,16 @@ class YTDLManager:
                     '-B',
                     updater_path,
                     os.path.abspath(sys.argv[0]),
-                    Config.DISCORD_REPORT_ENDPOINT,
+                    '--app-dir',
                     Config._APP_DIR,
+                    '--launch-cwd',
                     os.getcwd(),
-                ], cwd=Config._APP_DIR,
-                   env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'YTDL_UPDATE_TAG': latest_version})
+                ], cwd=Config._APP_DIR, env={
+                    **os.environ,
+                    'PYTHONDONTWRITEBYTECODE': '1',
+                    'YTDL_UPDATE_TAG': latest_version,
+                    'YTDL_DISCORD_REPORT_ENDPOINT': Config.DISCORD_REPORT_ENDPOINT,
+                })
                 return True
             else:
                 logging.info("You are using the latest version.")
@@ -1543,9 +1838,18 @@ class YTDLManager:
             return False
         except InterruptedError:
             raise
-        except Exception:
-            Logger.report_error(traceback.format_exc(), ctx=ErrorContext(
-                traceback_str=traceback.format_exc(), exception=UpdateError("Self-update failed")))
+        except requests.RequestException as e:
+            logging.warning("Unable to check for updates due to network error: %s", e)
+            return False
+        except Exception as e:
+            Logger.report_error(
+                f"Self-update check failed: {e}",
+                ctx=ErrorContext(
+                    operation="Self-update check",
+                    traceback_str=traceback.format_exc(),
+                    exception=UpdateError(str(e)),
+                ),
+            )
             return False
 
     @staticmethod
@@ -1556,13 +1860,31 @@ class YTDLManager:
             channel = Config.YT_DLP_VERSION_CHANNEL
             logging.info(f"Checking for yt-dlp updates ({channel})...")
             # We use --update-to [channel] which automatically checks if a newer version is available
-            subprocess.run([Config.EXECUTABLE, '--update-to', channel], check=True,
-                           stdin=subprocess.DEVNULL, timeout=Config.UPDATE_TIMEOUT_SECONDS)
+            result = subprocess.run(
+                [Config.EXECUTABLE, '--update-to', channel],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=Config.UPDATE_TIMEOUT_SECONDS,
+            )
             YTDLManager._check_maintenance_cancelled(cancel_event)
+            if result.returncode != 0:
+                output = (result.stdout or "").strip()
+                logging.error(
+                    "Failed to check/update yt-dlp (exit code %s).%s",
+                    result.returncode,
+                    f"\n{output[-2000:]}" if output else "",
+                )
         except InterruptedError:
             raise
+        except FileNotFoundError:
+            logging.warning("Executable not found for yt-dlp update: %s", Config.EXECUTABLE)
         except Exception as e:
-             logging.error(f"Failed to check/update yt-dlp: {e}")
+            logging.error(f"Failed to check/update yt-dlp: {e}")
 
     @staticmethod
     def _ensure_component_with_updater(
@@ -1615,11 +1937,12 @@ class YTDLManager:
                         for target in node.targets) for node in tree.body
             )
             returncode, output = SubprocessRunner.run(
-                [sys.executable, '-B', updater_path, updater_flag, Config.DISCORD_REPORT_ENDPOINT],
+                [sys.executable, '-B', updater_path, updater_flag],
                 cwd=Config._APP_DIR,
                 cancel_event=cancel_event,
                 timeout=Config.COMPONENT_TIMEOUT_SECONDS,
                 cooperative_cancel=supports_cancel,
+                extra_env={'YTDL_DISCORD_REPORT_ENDPOINT': Config.DISCORD_REPORT_ENDPOINT},
             )
             YTDLManager._check_maintenance_cancelled(cancel_event)
             output = output.strip()
@@ -1627,11 +1950,32 @@ class YTDLManager:
                 logging.info("%s repair output:\n%s", output_label, output[-8000:])
             if returncode != 0:
                 logging.error("%s repair exited with code %s.", output_label, returncode)
+                if "UPD-" not in output:
+                    specific = YTDLManager._detect_specific_error(output)
+                    Logger.report_error(
+                        f"{output_label} repair exited with code {returncode}.",
+                        ctx=ErrorContext(
+                            operation=f"Repair {output_label}",
+                            log_output=output,
+                            exception=specific or UpdateError(f"{output_label} repair failed"),
+                            extra={"Exit code": str(returncode)},
+                        ),
+                    )
                 return False
         except InterruptedError:
             raise
-        except Exception:
-            logging.error(repair_failure_message, traceback.format_exc())
+        except requests.RequestException as e:
+            logging.warning("Unable to download updater for %s due to network error: %s", output_label, e)
+            return False
+        except Exception as e:
+            Logger.report_error(
+                f"Unable to repair portable {output_label}: {e}",
+                ctx=ErrorContext(
+                    operation=f"Repair {output_label}",
+                    traceback_str=traceback.format_exc(),
+                    exception=e if isinstance(e, YTDLError) else UpdateError(str(e)),
+                ),
+            )
             return False
         finally:
             if downloaded_updater:
@@ -1647,7 +1991,14 @@ class YTDLManager:
             if on_ready:
                 on_ready()
         else:
-            logging.error(verification_failure_message, reason)
+            Logger.report_error(
+                verification_failure_message % reason,
+                ctx=ErrorContext(
+                    operation=f"Verify {output_label}",
+                    log_output=output,
+                    exception=UpdateError(reason),
+                ),
+            )
         return ready
 
     @staticmethod
@@ -1777,10 +2128,23 @@ def main():
         logging.error("%s", e)
         print(f"ERROR: {e}")
     except Exception as e:
-        Logger.report_error("Critical error in main loop", ctx=ErrorContext(
-            traceback_str=traceback.format_exc(), exception=YTDLError(f"Critical: {e}")))
-        input("Press ENTER to exit.")
+        error_id = Logger.report_error(
+            f"Critical error in main loop: {e}",
+            ctx=ErrorContext(
+                operation="CLI main loop",
+                traceback_str=traceback.format_exc(),
+                exception=YTDLError(f"Critical: {e}"),
+            ),
+        )
+        if sys.stderr or sys.stdout:
+            print(f"發生嚴重錯誤，錯誤代碼: {error_id}")
+        if sys.stdin is not None and not sys.stdin.closed:
+            try:
+                input("Press ENTER to exit.")
+            except (EOFError, RuntimeError):
+                pass
     finally:
+        Logger.flush_reports()
         if queue_lock is not None:
             queue_lock.release()
 

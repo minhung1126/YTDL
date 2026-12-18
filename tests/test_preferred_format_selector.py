@@ -612,5 +612,162 @@ class UpdaterReliabilityTests(unittest.TestCase):
         self.assertEqual(launch.call_args.kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
 
 
+class UpdaterErrorReportingTests(unittest.TestCase):
+    def setUp(self):
+        self_update._CANCEL_EVENT.clear()
+        self.addCleanup(self_update._CANCEL_EVENT.clear)
+        for method in ("get", "post"):
+            patcher = mock.patch.object(
+                self_update.requests,
+                method,
+                side_effect=AssertionError(f"Tests must mock self_update.requests.{method}."),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_report_error_updater_formats_sanitizes_and_attaches_safely(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("YTDL_TEST_TMPDIR")) as temp:
+            long_msg = (
+                r"Error in C:\Users\Alice\AppData\YTDL and http://user:Pass123@proxy.local:8080 "
+                + ("繁體中文" * 600)
+            )
+            with mock.patch.object(self_update.requests, "post", return_value=mock.Mock(status_code=200)) as post, \
+                    mock.patch.dict(os.environ, {"YTDL_UPDATE_TAG": "v2026.12.18.01"}):
+                error_id = self_update.report_error_updater(
+                    long_msg,
+                    "https://webhook.ymin.io/discord",
+                    operation="FFmpeg update",
+                    app_version="v2026.12.18.01",
+                    app_dir=temp,
+                )
+            self.assertTrue(error_id.startswith("UPD-"))
+            payload = json.loads(post.call_args.kwargs["data"]["payload_json"])
+            content = payload["content"]
+            self.assertEqual(payload["allowed_mentions"], {"parse": []})
+            self.assertLessEqual(len(content), self_update.DISCORD_CONTENT_LIMIT)
+            self.assertEqual(content.count("```"), 2)
+            self.assertIn("Python:", content)
+            self.assertIn("App version: v2026.12.18.01", content)
+            self.assertIn("Target tag: v2026.12.18.01", content)
+            self.assertIn("attached `updater_error.txt`", content)
+            self.assertNotIn("Alice", content)
+            self.assertNotIn("Pass123", content)
+
+            file_tuple = post.call_args.kwargs["files"]["file"]
+            self.assertEqual(file_tuple[2], "text/plain; charset=utf-8")
+            attached_text = file_tuple[1].read().decode("utf-8", errors="strict")
+            self.assertNotIn("Alice", attached_text)
+            self.assertNotIn("Pass123", attached_text)
+            self.assertIn(r"C:\Users\<USER>", attached_text)
+
+            with mock.patch.object(self_update.requests, "post", return_value=mock.Mock(status_code=200)) as post:
+                self_update.report_error_updater(
+                    "Short failure",
+                    "https://webhook.ymin.io/discord",
+                    app_dir=temp,
+                )
+            self.assertNotIn("files", post.call_args.kwargs)
+            self.assertNotIn("updater_error.txt", post.call_args.kwargs["json"]["content"])
+            self.assertEqual(post.call_args.kwargs["json"]["allowed_mentions"], {"parse": []})
+
+    def test_report_error_updater_utf8_truncation_and_suppression(self):
+        with mock.patch.object(self_update, "MAX_DIAGNOSTIC_BYTES", 256):
+            raw = self_update._utf8_safe_diagnostic_bytes("繁體中文診斷輸出\n" * 60)
+        self.assertLessEqual(len(raw), 256)
+        self.assertIn("診斷輸出", raw.decode("utf-8", errors="strict"))
+
+        with tempfile.TemporaryDirectory(dir=os.environ.get("YTDL_TEST_TMPDIR")) as temp:
+            (Path(temp) / ".gitignore").write_text("", encoding="utf-8")
+            with mock.patch.object(self_update.requests, "post") as post:
+                self_update.report_error_updater("Dev updater error", "https://webhook.ymin.io/discord", app_dir=temp)
+            post.assert_not_called()
+
+            with mock.patch.dict(os.environ, {"YTDL_DISABLE_ERROR_REPORTING": "1"}), \
+                    mock.patch.object(self_update.requests, "post") as post:
+                self_update.report_error_updater("Disabled error", "https://webhook.ymin.io/discord")
+            post.assert_not_called()
+
+    def test_keyboard_interrupt_rolls_back_without_reporting(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("YTDL_TEST_TMPDIR")) as temp:
+            app_dir = Path(temp)
+            (app_dir / "yt-dlp-ffmpeg.exe").write_bytes(b"old ffmpeg")
+            (app_dir / "yt-dlp-ffprobe.exe").write_bytes(b"old ffprobe")
+            archive = UpdaterReliabilityTests.zip_bytes([
+                ("build/bin/ffmpeg.exe", b"new ffmpeg"),
+                ("build/bin/ffprobe.exe", b"new ffprobe"),
+            ])
+            replace = os.replace
+
+            def interrupt_second(source, target):
+                if ".ytdl-ffmpeg-update-" in str(source) and Path(target).name == "yt-dlp-ffprobe.exe":
+                    raise KeyboardInterrupt()
+                replace(source, target)
+
+            with mock.patch.object(self_update, "_portable_target_dir", return_value=str(app_dir)), \
+                    mock.patch.object(self_update, "_ffmpeg_build_date", side_effect=UpdaterReliabilityTests.build_date), \
+                    mock.patch.object(self_update, "_http_get_with_retry", return_value=SimpleNamespace(content=archive)), \
+                    mock.patch.object(self_update.os, "replace", side_effect=interrupt_second), \
+                    mock.patch.object(self_update, "report_error_updater") as report:
+                with self.assertRaises(KeyboardInterrupt):
+                    self_update.update_ffmpeg(SimpleNamespace(), "https://webhook.ymin.io/discord", "20260712")
+            report.assert_not_called()
+            self.assertEqual((app_dir / "yt-dlp-ffmpeg.exe").read_bytes(), b"old ffmpeg")
+            self.assertEqual((app_dir / "yt-dlp-ffprobe.exe").read_bytes(), b"old ffprobe")
+
+            (app_dir / "YTDL.py").write_bytes(b"old app")
+            (app_dir / "YTDL_mul.py").write_bytes(b"old gui")
+            release_zip = UpdaterReliabilityTests.zip_bytes([
+                ("release/YTDL.py", b"__version__ = 'v2026.12.18.01'\nmarker = 'new'\n"),
+                ("release/YTDL_mul.py", b"marker = 'new gui'\n"),
+            ])
+            lock = mock.Mock()
+            with mock.patch.object(self_update, "_UpdateLock", return_value=lock), \
+                    mock.patch.object(self_update, "_http_get_with_retry", side_effect=[
+                        SimpleNamespace(json=lambda: {"zipball_url": "https://example.invalid/rel.zip", "tag_name": "v2026.12.18.01"}),
+                        SimpleNamespace(content=release_zip),
+                    ]), \
+                    mock.patch.object(self_update, "_load_updated_ytdl", side_effect=KeyboardInterrupt()), \
+                    mock.patch.object(self_update, "report_error_updater") as report:
+                with self.assertRaises(KeyboardInterrupt):
+                    self_update.program_files_update("https://webhook.ymin.io/discord", str(app_dir))
+            report.assert_not_called()
+            self.assertEqual((app_dir / "YTDL.py").read_bytes(), b"old app")
+            self.assertEqual((app_dir / "YTDL_mul.py").read_bytes(), b"old gui")
+
+    def test_ensure_portable_deno_non_windows_does_not_report(self):
+        with mock.patch.object(self_update.platform, "system", return_value="Linux"), \
+                mock.patch.object(self_update, "report_error_updater") as report:
+            self.assertIsNone(
+                self_update.ensure_portable_deno(
+                    SimpleNamespace(Config=SimpleNamespace(DENO_VERSION="2.9.3")),
+                    "https://webhook.ymin.io/discord",
+                )
+            )
+        report.assert_not_called()
+
+    def test_main_handles_none_stdin_and_named_or_positional_args(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("YTDL_TEST_TMPDIR")) as temp:
+            caller = Path(temp) / "YTDL.py"
+            caller.write_text("pass\n", encoding="utf-8")
+            with mock.patch.object(self_update, "_start_cancellation_listener"), \
+                    mock.patch.object(self_update, "program_files_update", return_value=False) as update, \
+                    mock.patch.dict(os.environ, {"YTDL_DISCORD_REPORT_ENDPOINT": "https://example.invalid/hook"}), \
+                    mock.patch.object(self_update.sys, "stdin", None), \
+                    mock.patch.object(sys, "argv", ["self_update.py", str(caller), "--app-dir", temp, "--launch-cwd", temp]):
+                with self.assertRaises(SystemExit) as exited:
+                    self_update.main()
+            self.assertEqual(exited.exception.code, 1)
+            update.assert_called_once_with("https://example.invalid/hook", temp)
+
+            with mock.patch.object(self_update, "_start_cancellation_listener"), \
+                    mock.patch.object(self_update, "program_files_update", return_value=True) as update, \
+                    mock.patch.object(self_update.subprocess, "Popen"), \
+                    mock.patch.object(sys, "argv", ["self_update.py", str(caller), "https://legacy.invalid/hook", temp, temp]):
+                with self.assertRaises(SystemExit) as exited:
+                    self_update.main()
+            self.assertEqual(exited.exception.code, 0)
+            update.assert_called_once_with("https://legacy.invalid/hook", temp)
+
+
 if __name__ == "__main__":
     unittest.main()

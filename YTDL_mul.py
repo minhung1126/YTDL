@@ -33,8 +33,8 @@ UI_TEXT = {
     "status_batch_cancelled": "已停止；本次成功 {successful} 個，失敗 {failed} 個，仍待處理 {remaining} 個。 | Stopped; successful: {successful}; failed: {failed}; pending: {remaining}.",
     "status_startup": "正在準備執行環境… | Preparing download environment…",
     "status_stopping": "正在停止，等待目前程序安全結束… | Stopping; waiting for the current process to finish safely…",
-    "status_error": "發生錯誤，請檢查日誌。 | An error occurred. Check logs.",
-    "status_clipboard_error": "錯誤：無法存取剪貼簿。 | Error: Could not access clipboard.",
+    "status_error": "發生錯誤（錯誤代碼：{error_id}）。 | An error occurred (Error ID: {error_id}).",
+    "status_clipboard_error": "錯誤：無法存取剪貼簿（錯誤代碼：{error_id}）。 | Error: Could not access clipboard (Error ID: {error_id}).",
     "msg_download_in_progress_title": "下載進行中 | Download In Progress",
     "msg_download_in_progress_body": "一個下載任務正在執行中。 | A download process is already running.",
     "msg_no_urls_title": "沒有網址 | No URLs",
@@ -43,12 +43,17 @@ UI_TEXT = {
     "msg_quit_body": "下載正在進行中，您確定要退出嗎？ | A download is in progress. Are you sure you want to quit?",
     "msg_startup_quit_body": "正在準備執行環境，您確定要停止並退出嗎？ | Environment setup is in progress. Stop and quit?",
     "msg_fatal_error_title": "嚴重錯誤 | Fatal Error",
-    "msg_fatal_error_body": "啟動時發生嚴重錯誤，請檢查日誌。 | A critical error occurred on startup. Please check the logs.",
+    "msg_fatal_error_body": "啟動時發生嚴重錯誤。\n詳細錯誤：{detail}\n錯誤代碼：{error_id}\n\nA critical error occurred on startup.",
+    "msg_download_error_body": "下載流程發生未預期的嚴重錯誤。\n詳細錯誤：{detail}\n錯誤代碼：{error_id}\n\nA critical error occurred during download.",
+    "msg_discard_error_title": "清除佇列失敗 | Failed to Discard Queue",
     "msg_resume_download_title": "繼續下載 | Resume Download",
     "msg_resume_download_body": "偵測到未完成的下載任務。選擇「稍後」或關閉此視窗會保留任務；「捨棄任務」會刪除待處理佇列。 | Continue now, keep for later, or discard the pending queue?"
 }
 
 class ClipboardWatcherApp:
+    MAX_CLIPBOARD_CONSECUTIVE_ERRORS = 3
+    MAX_BATCH_ERROR_POPUPS = 3
+
     def __init__(self, master):
         self.master = master
         master.title(UI_TEXT["window_title"])
@@ -64,6 +69,9 @@ class ClipboardWatcherApp:
         self._ui_events = queue.Queue()
         self._closing = False
         self._clipboard_backend = None
+        self._clipboard_failures = 0
+        self._batch_popup_count = 0
+        self._suppressed_batch_errors = []
         self._queue_lock = YTDL.YTDLManager.acquire_queue_lock()
 
         try:
@@ -107,12 +115,16 @@ class ClipboardWatcherApp:
             self._post_ui_event("startup_done")
         except InterruptedError:
             pass
-        except Exception:
-            YTDL.Logger.report_error(
-                "A critical error occurred on startup.",
-                ctx=YTDL.ErrorContext(traceback_str=traceback.format_exc()),
+        except Exception as e:
+            error_id = YTDL.Logger.report_error(
+                f"A critical error occurred on startup: {e}",
+                ctx=YTDL.ErrorContext(
+                    operation="GUI startup",
+                    traceback_str=traceback.format_exc(),
+                    exception=e,
+                ),
             )
-            self._post_ui_event("startup_error")
+            self._post_ui_event("startup_error", str(e), error_id)
 
     def check_and_handle_existing_meta(self):
         """Check if there are unfinished downloads and ask user if they want to continue."""
@@ -127,9 +139,19 @@ class ClipboardWatcherApp:
                     shutil.rmtree(YTDL.Config.META_DIR)
                     self._replace_url_display([])
                 except Exception as e:
-                    YTDL.Logger.report_error(
+                    error_id = YTDL.Logger.report_error(
                         f"Failed to delete meta directory: {YTDL.Config.META_DIR}",
-                        ctx=YTDL.ErrorContext(extra={"Error": str(e)})
+                        ctx=YTDL.ErrorContext(
+                            operation="Discard pending queue",
+                            traceback_str=traceback.format_exc(),
+                            exception=YTDL.MetadataError(str(e)),
+                            extra={"Directory": YTDL.Config.META_DIR},
+                        ),
+                    )
+                    messagebox.showerror(
+                        UI_TEXT["msg_discard_error_title"],
+                        f"無法刪除暫存佇列。\n詳細錯誤：{e}\n錯誤代碼：{error_id}",
+                        parent=self.master,
                     )
             elif result == "continue":
                 # Resume: start downloading from existing meta files
@@ -223,28 +245,49 @@ class ClipboardWatcherApp:
             self.status_var.set(UI_TEXT["status_stopped"])
         else:
             self.is_watching = True
+            self._clipboard_failures = 0
             try:
                 self._clipboard_backend.copy('')  # Clear clipboard
             except Exception as e:
-                YTDL.Logger.report_error(f"無法清空剪貼簿 (Could not clear clipboard): {e}")
+                YTDL.logging.warning("Unable to clear clipboard when starting watcher: %s", e)
             self.watch_button.config(text=UI_TEXT["stop_detecting"])
             self.status_var.set(UI_TEXT["status_watching"])
             self.poll_clipboard()
 
     def poll_clipboard(self):
-        if not self.is_watching: return
+        if not self.is_watching:
+            return
         try:
             current_clipboard = self._clipboard_backend.paste()
+            self._clipboard_failures = 0
             if current_clipboard:
                 found_urls = YTDL.Config.extract_youtube_urls(current_clipboard)
                 for url in found_urls:
                     if url not in self.detected_urls:
                         self.detected_urls[url] = None
                         self.update_url_display(url)
-        except Exception:
+        except Exception as e:
+            failures = getattr(self, "_clipboard_failures", 0) + 1
+            self._clipboard_failures = failures
+            if failures < self.MAX_CLIPBOARD_CONSECUTIVE_ERRORS:
+                YTDL.logging.warning(
+                    "Transient clipboard read failure (%s/%s): %s",
+                    failures,
+                    self.MAX_CLIPBOARD_CONSECUTIVE_ERRORS,
+                    e,
+                )
+                self.clipboard_after_id = self.master.after(1000, self.poll_clipboard)
+                return
             self.toggle_watching()
-            YTDL.Logger.report_error(f"Failed to access clipboard.\n{traceback.format_exc()}")
-            self.status_var.set(UI_TEXT["status_clipboard_error"])
+            error_id = YTDL.Logger.report_error(
+                f"Failed to access clipboard after {failures} attempts: {e}",
+                ctx=YTDL.ErrorContext(
+                    operation="Poll clipboard",
+                    traceback_str=traceback.format_exc(),
+                    exception=e,
+                ),
+            )
+            self.status_var.set(UI_TEXT["status_clipboard_error"].format(error_id=error_id))
             return
         self.clipboard_after_id = self.master.after(1000, self.poll_clipboard)
 
@@ -287,19 +330,28 @@ class ClipboardWatcherApp:
                     self._closing = True
                     self._wait_for_download_then_close()
                 elif event_type == "startup_error" and not self._closing:
+                    detail = payload[0] if len(payload) > 0 else "Unknown error"
+                    error_id = payload[1] if len(payload) > 1 else "N/A"
                     messagebox.showerror(
                         UI_TEXT["msg_fatal_error_title"],
-                        UI_TEXT["msg_fatal_error_body"],
+                        UI_TEXT["msg_fatal_error_body"].format(detail=detail, error_id=error_id),
                         parent=self.master,
                     )
                     self._closing = True
                     self._wait_for_download_then_close()
                 elif event_type == "error" and not self._closing:
-                    messagebox.showwarning(
-                        "下載失敗 | Download Failed",
-                        f"錯誤原因 | Error Reason:\n{payload[0]}",
-                        parent=self.master,
-                    )
+                    popup_count = getattr(self, "_batch_popup_count", 0)
+                    if popup_count < self.MAX_BATCH_ERROR_POPUPS:
+                        self._batch_popup_count = popup_count + 1
+                        messagebox.showwarning(
+                            "下載失敗 | Download Failed",
+                            f"錯誤原因 | Error Reason:\n{payload[0]}",
+                            parent=self.master,
+                        )
+                    else:
+                        if not hasattr(self, "_suppressed_batch_errors"):
+                            self._suppressed_batch_errors = []
+                        self._suppressed_batch_errors.append(str(payload[0]))
                 elif event_type == "batch_result" and not self._closing:
                     result, pending_urls = payload
                     self._replace_url_display(pending_urls)
@@ -309,6 +361,26 @@ class ClipboardWatcherApp:
                         failed=result.failed,
                         remaining=result.remaining,
                     ))
+                    suppressed = list(getattr(self, "_suppressed_batch_errors", ()))
+                    self._batch_popup_count = 0
+                    self._suppressed_batch_errors = []
+                    if suppressed:
+                        preview_lines = []
+                        for item in suppressed[:10]:
+                            lines = [line.strip() for line in item.splitlines() if line.strip()]
+                            id_line = next((line for line in lines if "ERR-" in line), "")
+                            summary = lines[0] if lines else item
+                            if id_line and id_line != summary:
+                                preview_lines.append(f"- {summary} ({id_line})")
+                            else:
+                                preview_lines.append(f"- {summary}")
+                        if len(suppressed) > 10:
+                            preview_lines.append(f"…另有 {len(suppressed) - 10} 筆錯誤")
+                        messagebox.showwarning(
+                            "其餘下載失敗摘要 | Additional Download Failures",
+                            f"另有 {len(suppressed)} 項失敗未逐一彈窗顯示：\n" + "\n".join(preview_lines),
+                            parent=self.master,
+                        )
                 elif event_type == "download_done" and not self._closing:
                     self.watch_button.config(state=tk.NORMAL)
                     self.download_button.config(state=tk.NORMAL)
@@ -343,6 +415,8 @@ class ClipboardWatcherApp:
         self.download_button.config(state=tk.DISABLED)
         self.status_var.set(UI_TEXT["status_starting_download"])
         self._cancel_download.clear()
+        self._batch_popup_count = 0
+        self._suppressed_batch_errors = []
 
         urls_to_download = list(self.detected_urls)
 
@@ -364,10 +438,17 @@ class ClipboardWatcherApp:
                 error_callback=self._schedule_error_popup,
             )
             self._post_ui_event("batch_result", result, YTDL.YTDLManager.pending_urls())
-        except Exception:
-            error_message = "A critical error occurred during the download process."
-            self._post_ui_event("status", UI_TEXT["status_error"])
-            YTDL.Logger.report_error(error_message, ctx=YTDL.ErrorContext(traceback_str=traceback.format_exc()))
+        except Exception as e:
+            error_id = YTDL.Logger.report_error(
+                f"A critical error occurred during the download process: {e}",
+                ctx=YTDL.ErrorContext(
+                    operation="GUI download worker",
+                    traceback_str=traceback.format_exc(),
+                    exception=e,
+                ),
+            )
+            self._post_ui_event("status", UI_TEXT["status_error"].format(error_id=error_id))
+            self._post_ui_event("error", UI_TEXT["msg_download_error_body"].format(detail=e, error_id=error_id))
         finally:
             self._post_ui_event("download_done")
 
@@ -399,6 +480,7 @@ class ClipboardWatcherApp:
         self._close_window()
 
     def _close_window(self):
+        YTDL.Logger.flush_reports()
         if self._queue_lock is not None:
             self._queue_lock.release()
             self._queue_lock = None
@@ -416,15 +498,23 @@ if __name__ == "__main__":
         if root is not None:
             root.withdraw()
             messagebox.showwarning("下載佇列使用中 | Download Queue Busy", str(e), parent=root)
-    except Exception:
-        YTDL.Logger.report_error("A critical error occurred on startup.", ctx=YTDL.ErrorContext(traceback_str=traceback.format_exc()))
+    except Exception as e:
+        error_id = YTDL.Logger.report_error(
+            f"A critical error occurred on startup: {e}",
+            ctx=YTDL.ErrorContext(
+                operation="GUI startup",
+                traceback_str=traceback.format_exc(),
+                exception=e,
+            ),
+        )
+        YTDL.Logger.flush_reports()
         try:
             if root is None:
                 root = tk.Tk()
             root.withdraw()
             messagebox.showerror(
                 UI_TEXT["msg_fatal_error_title"],
-                UI_TEXT["msg_fatal_error_body"],
+                UI_TEXT["msg_fatal_error_body"].format(detail=e, error_id=error_id),
                 parent=root,
             )
         finally:
@@ -435,5 +525,6 @@ if __name__ == "__main__":
             for worker in (app.startup_thread, app.download_thread):
                 if worker is not None and worker.is_alive():
                     worker.join()
+            YTDL.Logger.flush_reports()
             app._queue_lock.release()
             app._queue_lock = None

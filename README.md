@@ -307,14 +307,14 @@ flowchart TD
 
 ### 錯誤回報內容
 
-程式對重大錯誤會產生類似 `ERR-YYYYMMDD-HHMMSS-ABC123` 的錯誤代碼；更新器使用 `UPD-…` 前綴。錯誤摘要會出現在主控台或 GUI 訊息中。程式會透過公開的 `https://webhook.ymin.io/discord` 中繼端點通知 Discord；中繼端點會透明轉送原本的 Discord 請求格式：
+程式對重大錯誤會產生類似 `ERR-YYYYMMDD-HHMMSS-ABC123` 的錯誤代碼；更新器使用 `UPD-…` 前綴。錯誤摘要與錯誤代碼會出現在主控台、GUI 狀態列或錯誤彈窗中。正式版執行期間發生未預期錯誤時，程式會在背景非同步透過公開的 `https://webhook.ymin.io/discord` 中繼端點通知 Discord（並對相同錯誤去重與節流，避免阻塞介面或洗版）；中繼端點會透明轉送原本的 Discord 請求格式：
 
-- 錯誤代碼、錯誤類型、作業名稱與程式／Windows 版本；
+- 錯誤代碼、錯誤類型、作業名稱、程式版本、Python 版本與作業系統建置版本（OS build）；
 - 發生問題的網址與影片標題（若程式已取得）；
-- yt-dlp 輸出或 Python traceback，作為附加診斷文字檔；
-- 若診斷內容超過 8 MiB，僅保留最後一段內容並標記截斷。
+- yt-dlp 輸出、Python traceback 或過長錯誤內容，作為附加診斷文字檔（UTF-8）；
+- 若診斷內容超過 8 MiB，會沿著 UTF-8 字元邊界保留最後一段內容並標記截斷。
 
-程式刻意不蒐集 Windows 使用者帳號或電腦名稱；但**網址、影片標題、yt-dlp 日誌與 traceback 仍可能含有您不想外傳的資訊**。Discord Webhook Secret 只應保存在 Worker 端，請勿公開或提交到原始碼。
+遠端回報前會自動遮蔽本機使用者目錄路徑（如 `C:\Users\<USER>`）、網址中的帳密、驗證／Cookie 標頭與 Discord Webhook 網址；程式也不蒐集 Windows 使用者帳號或電腦名稱，但**網址、影片標題、yt-dlp 日誌與 traceback 仍可能包含您正在請求的內容識別資訊**。開發模式（`dev`）預設不傳送遠端回報，正式版亦可透過設定環境變數 `YTDL_DISABLE_ERROR_REPORTING=1` 完全停用遠端錯誤回報。Discord Webhook Secret 只應保存在 Worker 端，請勿公開或提交到原始碼。
 
 ### 常見問題
 
