@@ -170,6 +170,11 @@ class Config:
     META_DIR = os.path.join(_APP_DIR, 'meta')
     EXECUTABLE = 'yt-dlp'
     CONCURRENT_FRAGMENTS = "8"  # String: passed directly as CLI args to yt-dlp
+    LIVE_CONCURRENT_FRAGMENTS = "4"  # String: passed directly as CLI args to yt-dlp for livestreams
+    LIVE_FRAGMENT_RETRIES = "10"  # Bounded retries so ended livestreams finish cleanly
+    LIVE_META_STALE_SECONDS = 60.0  # Refresh live/post-live status before downloading stale queue entries
+    LIVE_POST_END_POLL_INTERVALS = (15.0, 30.0)  # Bounded, cancellable wait when a stream just ended
+    LIVE_STOP_GRACE_SECONDS = 15.0  # Wait briefly on CLI Ctrl+C so yt-dlp can finalize a live recording
     PROGRESS_BAR_SECONDS = "2"  # String: passed directly as CLI args to yt-dlp
     SUBPROCESS_HEARTBEAT_SECONDS = 60
     MAX_SUBPROCESS_LOG_BYTES = 8 * 1024 * 1024
@@ -401,6 +406,21 @@ class LiveEventNotStartedError(DownloadError):
     """Raised when a live stream or premiere has not started yet."""
     report = False
     reason_title_zh_tw = "直播或首播尚未開始，無法下載"
+
+class LiveStreamEndedError(DownloadError):
+    """Raised when a live stream has ended and its replay is still processing or unavailable."""
+    report = False
+    reason_title_zh_tw = "直播已結束，YouTube 可能仍在處理回放影片，請稍後再試"
+
+class LiveStreamRecordingUnavailableError(DownloadError):
+    """Raised when a finished live stream has no retained recording/replay."""
+    report = False
+    reason_title_zh_tw = "直播已結束，且此直播未保留回放錄影"
+
+class ChannelNotLiveError(DownloadError):
+    """Raised when a channel /live URL has no active live broadcast."""
+    report = False
+    reason_title_zh_tw = "此頻道目前沒有進行中的直播"
 
 class BotCheckError(DownloadError):
     """Raised when YouTube demands sign-in/anti-bot verification."""
@@ -863,6 +883,7 @@ class SubprocessRunner:
         cwd: Optional[str] = None,
         cooperative_cancel: bool = False,
         extra_env: Optional[Dict[str, str]] = None,
+        graceful_interrupt: bool = False,
     ) -> Tuple[int, str]:
         if context is None:
             context = {}
@@ -1026,6 +1047,28 @@ class SubprocessRunner:
                             if safe_to_stop and time.monotonic() - requested_at >= Config.COOPERATIVE_CANCEL_GRACE_SECONDS:
                                 SubprocessRunner._terminate_process_tree(process)
                             time.sleep(0.1)
+                    elif graceful_interrupt and process.poll() is None:
+                        logging.info(
+                            "Waiting up to %ss for live download subprocess PID %s to finish cleanly "
+                            "(press Ctrl+C again to force stop)...",
+                            int(Config.LIVE_STOP_GRACE_SECONDS),
+                            process.pid,
+                        )
+                        requested_at = time.monotonic()
+                        try:
+                            while process.poll() is None:
+                                if time.monotonic() - requested_at >= Config.LIVE_STOP_GRACE_SECONDS:
+                                    logging.warning(
+                                        "Live download subprocess PID %s did not exit within grace period; terminating.",
+                                        process.pid,
+                                    )
+                                    SubprocessRunner._terminate_process_tree(process)
+                                    process.wait(timeout=5)
+                                    break
+                                time.sleep(0.1)
+                        except KeyboardInterrupt:
+                            SubprocessRunner._terminate_process_tree(process)
+                            process.wait(timeout=5)
                     else:
                         SubprocessRunner._terminate_process_tree(process)
                         process.wait(timeout=5)
@@ -1091,7 +1134,7 @@ class PreferredFormatSelector:
     }
 
     @classmethod
-    def select(cls, formats: Any) -> Optional[str]:
+    def select(cls, formats: Any, *, prefer_from_start: bool = False) -> Optional[str]:
         """Return ``video_id+audio_id`` for the preferred matching pair.
 
         The order is resolution, FPS, dynamic range, codec family, and
@@ -1103,6 +1146,9 @@ class PreferredFormatSelector:
 
         video_formats = [fmt for fmt in formats if cls._is_video_only(fmt)]
         audio_formats = [fmt for fmt in formats if cls._is_audio_only(fmt)]
+        if prefer_from_start and any(isinstance(fmt, dict) and fmt.get("is_from_start") is True for fmt in formats):
+            video_formats = [fmt for fmt in video_formats if fmt.get("is_from_start") is True]
+            audio_formats = [fmt for fmt in audio_formats if fmt.get("is_from_start") is True]
         candidates = []
         for video in video_formats:
             family = cls._video_family(video)
@@ -1252,6 +1298,30 @@ class Video:
         self.playlist_url = self._clean_meta_value(self.meta.get("playlist_webpage_url")) or self._clean_meta_value(self.meta.get("playlist_url"))
         self.playlist_index = self.meta.get("playlist_index")
         self.title = self._clean_meta_value(self.meta.get("title")) or "N/A"
+        self.live_status = self.extract_live_status(self.meta)
+        self.is_live = self.live_status == "is_live"
+        self.is_post_live = self.live_status == "post_live"
+        self.was_live = self.live_status == "was_live"
+        self.is_upcoming = self.live_status == "is_upcoming"
+
+    @classmethod
+    def extract_live_status(cls, meta: Any) -> str:
+        if not isinstance(meta, dict):
+            return "not_live"
+        status = cls._clean_meta_value(meta.get("live_status")).lower()
+        if status:
+            return status
+        if meta.get("is_live") is True:
+            return "is_live"
+        if meta.get("is_upcoming") is True:
+            return "is_upcoming"
+        if meta.get("was_live") is True:
+            return "was_live"
+        return "not_live"
+
+    @property
+    def requires_live_download(self) -> bool:
+        return self.is_live or self.is_post_live
         
     def _read_meta(self) -> dict:
         try:
@@ -1278,14 +1348,25 @@ class Video:
             )
             return {}
 
-    def get_download_args(self) -> list:
+    def get_download_args(self, *, no_continue: bool = False) -> list:
         # Determine template based on content type
         # Check for truthy 'playlist' value; the key often exists with None for single videos
         is_playlist = bool(self.playlist) or bool(self.playlist_url) or Config.is_playlist_or_channel_url(self.webpage_url)
         template = self._get_output_template(is_playlist)
+        is_live_mode = self.requires_live_download
         
-        selected_format = PreferredFormatSelector.select(self.meta.get("formats"))
-        if selected_format:
+        selected_format = PreferredFormatSelector.select(
+            self.meta.get("formats"),
+            prefer_from_start=is_live_mode,
+        )
+        if is_live_mode:
+            if selected_format:
+                format_args = ['-f', f'{selected_format}/bv*+ba/b', '-S', 'res,fps,hdr:12,proto']
+                logging.info("Selected preferred live format pair with fallback: %s", selected_format)
+            else:
+                format_args = ['-f', 'bv*+ba/b', '-S', 'res,fps,hdr:12,proto']
+                logging.warning("No preferred live codec pair found; falling back to yt-dlp live format sorting.")
+        elif selected_format:
             format_args = ['-f', selected_format]
             logging.info("Selected preferred format pair: %s", selected_format)
         else:
@@ -1297,7 +1378,18 @@ class Video:
         args = [
             Config.EXECUTABLE,
             *format_args,
-            '--embed-subs', '--sub-langs', 'all,-live_chat',
+        ]
+        if is_live_mode:
+            args.extend([
+                '--live-from-start',
+                '--hls-use-mpegts',
+                '--fragment-retries', Config.LIVE_FRAGMENT_RETRIES,
+                '--remux-video', 'mkv',
+            ])
+        else:
+            args.extend(['--embed-subs', '--sub-langs', 'all,-live_chat'])
+
+        args.extend([
             '--embed-thumbnail', '--embed-metadata',
             # Prevent FFmpeg from blocking on an inherited console handle when
             # this application is launched as a GUI process on Windows.
@@ -1305,11 +1397,17 @@ class Video:
             '--merge-output-format', 'mkv',
             '--encoding', 'utf-8',
             '--force-ipv4',
-            '--concurrent-fragments', Config.CONCURRENT_FRAGMENTS,
+            '--concurrent-fragments', (
+                Config.LIVE_CONCURRENT_FRAGMENTS if is_live_mode else Config.CONCURRENT_FRAGMENTS
+            ),
             '--progress-delta', Config.PROGRESS_BAR_SECONDS,
+        ])
+        if no_continue:
+            args.append('--no-continue')
+        args.extend([
             '-o', template,
             '--verbose'
-        ]
+        ])
 
         if Config.FFMPEG_BINARY:
             args.extend(['--ffmpeg-location', Config.FFMPEG_BINARY])
@@ -1356,19 +1454,28 @@ class Video:
         value = str(value).strip()
         return "" if value.upper() == "NA" else value
 
-    def _get_fresh_source_args(self) -> list:
+    def get_probe_url(self) -> Optional[str]:
         if self.webpage_url and not Config.is_playlist_or_channel_url(self.webpage_url):
-            args = []
-            if not Config.is_playlist_or_channel_url(self.webpage_url):
-                args.append('--no-playlist')
-            args.append(self.webpage_url)
-            return args
+            return self.webpage_url
 
         video_id = self._clean_meta_value(self.meta.get('id'))
         if video_id and (Config.is_youtube_url(self.webpage_url)
                          or Config.is_youtube_url(self.playlist_url)
                          or self.meta.get('extractor_key') == 'Youtube'):
-            return ['--no-playlist', f'https://www.youtube.com/watch?v={video_id}']
+            return f'https://www.youtube.com/watch?v={video_id}'
+        return None
+
+    def get_output_dir(self) -> str:
+        is_playlist = bool(self.playlist) or bool(self.playlist_url) or Config.is_playlist_or_channel_url(self.webpage_url)
+        if not is_playlist:
+            return os.getcwd()
+        folder_name = self.playlist or self.playlist_id or "Playlist"
+        return os.path.join(os.getcwd(), self._sanitize_path_part(folder_name))
+
+    def _get_fresh_source_args(self) -> list:
+        probe_url = self.get_probe_url()
+        if probe_url:
+            return ['--no-playlist', probe_url]
 
         logging.warning(f"Missing webpage URL in meta file; falling back to stale info json: {self.meta_filepath}")
         return ['--load-info-json', self.meta_filepath]
@@ -1509,6 +1616,22 @@ class YTDLManager:
         if "live event will begin" in error_text or "premieres in" in error_text:
             return LiveEventNotStartedError("Live event or premiere has not started.")
         if (
+            "this live stream recording is not available" in error_text
+            or "live stream recording is not available" in error_text
+        ):
+            return LiveStreamRecordingUnavailableError("Live stream recording is not available.")
+        if (
+            "this live event has ended" in error_text
+            or "live event has ended" in error_text
+            or "post-live manifestless" in error_text
+        ):
+            return LiveStreamEndedError("Live event has ended and replay is not ready yet.")
+        if (
+            "the channel is not currently live" in error_text
+            or "channel is not currently live" in error_text
+        ):
+            return ChannelNotLiveError("Channel is not currently live.")
+        if (
             "video unavailable" in error_text
             or "404 not found" in error_text
             or "video has been removed" in error_text
@@ -1546,8 +1669,9 @@ class YTDLManager:
         full_log: str,
         url: str = "",
         title: str = "",
+        override_error: Optional[YTDLError] = None,
     ) -> str:
-        specific_error = YTDLManager._detect_specific_error(full_log)
+        specific_error = override_error or YTDLManager._detect_specific_error(full_log)
         exception_to_report = specific_error or DownloadError(failure_message)
         message = str(specific_error) if specific_error else failure_message
         extracted_error = (
@@ -1602,6 +1726,7 @@ class YTDLManager:
                 '--write-info-json', '--encoding', 'utf-8', '--verbose',
                 '--force-ipv4',
                 '--concurrent-fragments', Config.CONCURRENT_FRAGMENTS,
+                '--live-from-start',
                 url
             ]
             
@@ -1649,19 +1774,374 @@ class YTDLManager:
                 yield v
 
     @staticmethod
+    def _write_updated_meta(video: Video, updated_meta: dict) -> None:
+        merged = dict(updated_meta)
+        for field in (*Video.PRESERVED_METADATA_FIELDS, "playlist_url"):
+            if Video._clean_meta_value(merged.get(field)) == "":
+                original_value = video.meta.get(field)
+                if Video._clean_meta_value(original_value) != "":
+                    merged[field] = original_value
+        meta_dir = os.path.dirname(os.path.abspath(video.meta_filepath))
+        os.makedirs(meta_dir, exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', delete=False, dir=meta_dir, suffix='.tmp'
+            ) as stream:
+                temp_path = stream.name
+                json.dump(merged, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, video.meta_filepath)
+        finally:
+            if temp_path and os.path.isfile(temp_path):
+                os.remove(temp_path)
+
+    @staticmethod
+    def _mark_meta_post_live(video: Video) -> None:
+        updated_meta = dict(video.meta)
+        updated_meta["live_status"] = "post_live"
+        updated_meta["is_live"] = False
+        try:
+            YTDLManager._write_updated_meta(video, updated_meta)
+        except OSError as error:
+            logging.warning("Unable to mark metadata as post_live (%s): %s", video.meta_filepath, error)
+
+    @staticmethod
+    def _is_live_meta_stale(video: Video) -> bool:
+        if video.is_post_live:
+            return True
+        if not video.is_live:
+            return False
+        try:
+            return (time.time() - os.path.getmtime(video.meta_filepath)) >= Config.LIVE_META_STALE_SECONDS
+        except OSError:
+            return False
+
+    @staticmethod
+    def _probe_video_metadata(
+        video: Video,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[dict], int, str]:
+        probe_url = video.get_probe_url()
+        if not probe_url:
+            return None, -1, ""
+        meta_parent = os.path.dirname(os.path.abspath(video.meta_filepath))
+        temp_parent = meta_parent if meta_parent and os.path.isdir(meta_parent) else None
+        with tempfile.TemporaryDirectory(prefix='.probe-', dir=temp_parent) as probe_dir:
+            args = [
+                Config.EXECUTABLE,
+                '--no-download',
+                '--no-write-playlist-metafiles',
+                '--no-playlist',
+                '--write-info-json',
+                '--encoding', 'utf-8',
+                '--force-ipv4',
+                '--live-from-start',
+                '-o', os.path.join(probe_dir, 'probe_%(id)s'),
+                '--verbose',
+            ]
+            if Config.is_youtube_url(probe_url):
+                js_runtime_args, reason = Config.get_youtube_js_runtime_args()
+                if js_runtime_args:
+                    args.extend(js_runtime_args)
+                else:
+                    logging.warning("Portable Deno is unavailable; probing metadata without a JS runtime: %s", reason)
+            args.append(probe_url)
+            returncode, probe_log = SubprocessRunner.run(
+                args,
+                {"Title": video.title, "URL": probe_url},
+                cancel_event=cancel_event,
+            )
+            if (cancel_event is not None and cancel_event.is_set()) or returncode != 0:
+                return None, returncode, probe_log
+            entries = sorted(os.listdir(probe_dir))
+            json_files = [name for name in entries if name.endswith(".info.json")]
+            if not json_files:
+                json_files = [name for name in entries if name.endswith(".json")]
+            if not json_files:
+                return None, -1, probe_log
+            try:
+                with open(os.path.join(probe_dir, json_files[0]), encoding='utf-8') as stream:
+                    data = json.load(stream)
+                if not isinstance(data, dict):
+                    return None, -1, probe_log
+                return data, 0, probe_log
+            except (OSError, ValueError):
+                return None, -1, probe_log
+
+    @staticmethod
+    def _wait_cancellable(seconds: float, cancel_event: Optional[threading.Event]) -> bool:
+        if cancel_event is not None:
+            return cancel_event.wait(seconds)
+        time.sleep(seconds)
+        return False
+
+    @staticmethod
+    def _cleanup_live_temp_files(video: Video) -> None:
+        video_id = Video._clean_meta_value(video.meta.get("id"))
+        if not video_id:
+            return
+        output_dir = video.get_output_dir()
+        if not os.path.isdir(output_dir):
+            return
+        marker = f".{video_id}."
+        for name in os.listdir(output_dir):
+            if marker not in name:
+                continue
+            if not (name.endswith(".part") or name.endswith(".ytdl") or ".part-Frag" in name):
+                continue
+            path = os.path.join(output_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                os.remove(path)
+            except OSError as error:
+                logging.warning("Unable to remove leftover live temp file %s: %s", path, error)
+
+    @staticmethod
+    def _is_non_transition_error(error: Optional[YTDLError]) -> bool:
+        return isinstance(
+            error,
+            (ExecutableNotFoundError, StorageSpaceError, BotCheckError, AgeRestrictedError, GeoRestrictedError),
+        )
+
+    @staticmethod
+    def _is_terminal_probe_error(error: Optional[YTDLError]) -> bool:
+        return isinstance(
+            error,
+            (
+                LiveStreamRecordingUnavailableError,
+                PrivateVideoError,
+                VideoUnavailableError,
+                PremiumRequiredError,
+                AgeRestrictedError,
+                GeoRestrictedError,
+                BotCheckError,
+                ExecutableNotFoundError,
+                LiveEventNotStartedError,
+            ),
+        )
+
+    @staticmethod
+    def _handle_live_download_failure(
+        video: Video,
+        returncode: int,
+        full_log: str,
+        cancel_event: Optional[threading.Event] = None,
+        status_callback: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        if video.get_probe_url() is None:
+            return False, YTDLManager._report_yt_dlp_failure(
+                "Download video",
+                f"Download failed. yt-dlp exited with code {returncode}.",
+                returncode,
+                full_log,
+                url=video.webpage_url,
+                title=video.title,
+            )
+
+        tried_post_live_retry = False
+        latest_ended_rc = returncode
+        latest_ended_log = full_log
+        still_processing = False
+
+        for delay in (0.0, *Config.LIVE_POST_END_POLL_INTERVALS):
+            if delay > 0:
+                if status_callback:
+                    status_callback("waiting_live_end")
+                if YTDLManager._wait_cancellable(delay, cancel_event):
+                    return False, "Download cancelled."
+            elif cancel_event is not None and cancel_event.is_set():
+                return False, "Download cancelled."
+
+            probe_meta, probe_rc, probe_log = YTDLManager._probe_video_metadata(
+                video, cancel_event=cancel_event
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "Download cancelled."
+
+            if probe_meta is not None:
+                probe_status = Video.extract_live_status(probe_meta)
+                if probe_status in {"was_live", "not_live"}:
+                    logging.info(
+                        "Live stream transitioned to VOD (%s); downloading replay: %s",
+                        probe_status,
+                        video.title,
+                    )
+                    if status_callback:
+                        status_callback("download_vod_after_live")
+                    YTDLManager._write_updated_meta(video, probe_meta)
+                    vod_video = Video(video.meta_filepath)
+                    if not vod_video.is_valid:
+                        return False, f"Invalid video metadata: {os.path.basename(video.meta_filepath)}"
+                    vod_rc, vod_log = SubprocessRunner.run(
+                        vod_video.get_download_args(no_continue=True),
+                        {"Title": vod_video.title, "URL": vod_video.webpage_url},
+                        cancel_event=cancel_event,
+                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False, "Download cancelled."
+                    if vod_rc == 0:
+                        YTDLManager._cleanup_live_temp_files(vod_video)
+                        os.remove(vod_video.meta_filepath)
+                        return True, None
+                    return False, YTDLManager._report_yt_dlp_failure(
+                        "Download video",
+                        f"Download failed. yt-dlp exited with code {vod_rc}.",
+                        vod_rc,
+                        vod_log,
+                        url=vod_video.webpage_url,
+                        title=vod_video.title,
+                    )
+                if probe_status == "post_live":
+                    if probe_meta.get("formats") and not tried_post_live_retry and video.is_live:
+                        tried_post_live_retry = True
+                        YTDLManager._write_updated_meta(video, probe_meta)
+                        post_live_video = Video(video.meta_filepath)
+                        if not post_live_video.is_valid:
+                            return False, f"Invalid video metadata: {os.path.basename(video.meta_filepath)}"
+                        post_rc, post_log = SubprocessRunner.run(
+                            post_live_video.get_download_args(no_continue=True),
+                            {"Title": post_live_video.title, "URL": post_live_video.webpage_url},
+                            cancel_event=cancel_event,
+                            graceful_interrupt=True,
+                        )
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False, "Download cancelled."
+                        if post_rc == 0:
+                            YTDLManager._cleanup_live_temp_files(post_live_video)
+                            os.remove(post_live_video.meta_filepath)
+                            return True, None
+                        video = post_live_video
+                        returncode = post_rc
+                        full_log = post_log
+                        latest_ended_rc = post_rc
+                        latest_ended_log = post_log
+                        still_processing = True
+                        continue
+                    latest_ended_rc = returncode
+                    latest_ended_log = full_log or probe_log
+                    still_processing = True
+                    continue
+                if probe_status == "is_live":
+                    still_processing = False
+                    break
+                still_processing = False
+                break
+
+            probe_error = YTDLManager._detect_specific_error(probe_log)
+            if isinstance(probe_error, LiveStreamEndedError):
+                latest_ended_rc = probe_rc
+                latest_ended_log = probe_log
+                still_processing = True
+                continue
+            if YTDLManager._is_terminal_probe_error(probe_error):
+                return False, YTDLManager._report_yt_dlp_failure(
+                    "Download video",
+                    str(probe_error),
+                    probe_rc,
+                    probe_log,
+                    url=video.webpage_url,
+                    title=video.title,
+                    override_error=probe_error,
+                )
+            still_processing = False
+            break
+
+        if still_processing:
+            YTDLManager._mark_meta_post_live(video)
+            return False, YTDLManager._report_yt_dlp_failure(
+                "Download video",
+                "Live event has ended and replay is still processing.",
+                latest_ended_rc,
+                latest_ended_log,
+                url=video.webpage_url,
+                title=video.title,
+                override_error=LiveStreamEndedError("Live event has ended and replay is still processing."),
+            )
+
+        return False, YTDLManager._report_yt_dlp_failure(
+            "Download video",
+            f"Download failed. yt-dlp exited with code {returncode}.",
+            returncode,
+            full_log,
+            url=video.webpage_url,
+            title=video.title,
+        )
+
+    @staticmethod
     def download_video(
         video: Video,
         cancel_event: Optional[threading.Event] = None,
+        status_callback: Optional[Callable[[str], None]] = None,
     ) -> Tuple[bool, Optional[str]]:
-        logging.info(f"--- Downloading: {video.title} ---")
         try:
             if cancel_event is not None and cancel_event.is_set():
                 return False, "Download cancelled."
+            if video.requires_live_download and YTDLManager._is_live_meta_stale(video):
+                probe_meta, probe_rc, probe_log = YTDLManager._probe_video_metadata(
+                    video, cancel_event=cancel_event
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "Download cancelled."
+                if probe_meta is not None:
+                    YTDLManager._write_updated_meta(video, probe_meta)
+                    refreshed = Video(video.meta_filepath)
+                    if refreshed.is_valid:
+                        video = refreshed
+                    if video.is_post_live and not probe_meta.get("formats"):
+                        return False, YTDLManager._report_yt_dlp_failure(
+                            "Download video",
+                            "Live event has ended and replay is still processing.",
+                            probe_rc,
+                            probe_log,
+                            url=video.webpage_url,
+                            title=video.title,
+                            override_error=LiveStreamEndedError(
+                                "Live event has ended and replay is still processing."
+                            ),
+                        )
+                    if not video.requires_live_download and status_callback:
+                        status_callback("download_vod_after_live")
+                else:
+                    probe_error = YTDLManager._detect_specific_error(probe_log)
+                    if isinstance(probe_error, LiveStreamEndedError):
+                        YTDLManager._mark_meta_post_live(video)
+                        return False, YTDLManager._report_yt_dlp_failure(
+                            "Download video",
+                            str(probe_error),
+                            probe_rc,
+                            probe_log,
+                            url=video.webpage_url,
+                            title=video.title,
+                            override_error=probe_error,
+                        )
+                    if YTDLManager._is_terminal_probe_error(probe_error):
+                        return False, YTDLManager._report_yt_dlp_failure(
+                            "Download video",
+                            str(probe_error),
+                            probe_rc,
+                            probe_log,
+                            url=video.webpage_url,
+                            title=video.title,
+                            override_error=probe_error,
+                        )
+                    logging.warning(
+                        "Unable to refresh live metadata for %s; continuing with cached metadata.",
+                        video.title,
+                    )
+
+            if video.requires_live_download:
+                logging.info("--- Downloading live stream from start: %s ---", video.title)
+            else:
+                logging.info(f"--- Downloading: {video.title} ---")
             args = video.get_download_args()
             returncode, full_log = SubprocessRunner.run(
                 args,
                 {"Title": video.title, "URL": video.webpage_url},
                 cancel_event=cancel_event,
+                graceful_interrupt=video.requires_live_download,
             )
 
             if cancel_event is not None and cancel_event.is_set():
@@ -1669,7 +2149,20 @@ class YTDLManager:
 
             if returncode == 0:
                 os.remove(video.meta_filepath)
+                if video.requires_live_download:
+                    logging.info("--- Live stream ended and saved: %s ---", video.title)
                 return True, None
+
+            if video.requires_live_download:
+                primary_error = YTDLManager._detect_specific_error(full_log)
+                if not YTDLManager._is_non_transition_error(primary_error):
+                    return YTDLManager._handle_live_download_failure(
+                        video,
+                        returncode,
+                        full_log,
+                        cancel_event=cancel_event,
+                        status_callback=status_callback,
+                    )
             
             return False, YTDLManager._report_yt_dlp_failure(
                 "Download video",
@@ -1744,8 +2237,17 @@ class YTDLManager:
                 report_failure(detail)
                 continue
             if progress_callback:
-                progress_callback('download', current, len(paths), video.title)
-            success, error = YTDLManager.download_video(video, cancel_event=cancel_event)
+                phase = 'download_live' if video.requires_live_download else 'download'
+                progress_callback(phase, current, len(paths), video.title)
+                success, error = YTDLManager.download_video(
+                    video,
+                    cancel_event=cancel_event,
+                    status_callback=lambda next_phase, c=current, t=len(paths), title=video.title: progress_callback(
+                        next_phase, c, t, title
+                    ),
+                )
+            else:
+                success, error = YTDLManager.download_video(video, cancel_event=cancel_event)
             if cancelled():
                 break
             if success:

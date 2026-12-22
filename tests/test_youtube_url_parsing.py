@@ -340,6 +340,297 @@ class DownloadLifecycleTests(unittest.TestCase):
         self.assertFalse(updater.exists())
         warning.assert_not_called()
 
+    def test_dl_meta_from_url_passes_live_from_start(self):
+        with mock.patch.object(SubprocessRunner, 'run', return_value=(0, '')) as run, \
+                mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')):
+            ok, err = YTDLManager.dl_meta_from_url('https://www.youtube.com/watch?v=live123')
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertIn('--live-from-start', run.call_args.args[0])
+
+    def test_live_download_finishes_cleanly_on_stream_end(self):
+        path = self.write_meta('live.json', {
+            'id': 'live123',
+            'title': 'Live Show',
+            'webpage_url': 'https://www.youtube.com/watch?v=live123',
+            'live_status': 'is_live',
+        })
+        video = Video(str(path))
+        with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(SubprocessRunner, 'run', return_value=(0, 'complete')) as run, \
+                mock.patch.object(YTDLManager, '_probe_video_metadata') as probe:
+            ok, err = YTDLManager.download_video(video)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertFalse(path.exists())
+        self.assertTrue(run.call_args.kwargs['graceful_interrupt'])
+        probe.assert_not_called()
+
+    def test_live_download_transitions_to_vod_when_stream_ends_mid_download(self):
+        playlist_name = 'Saved Show'
+        output_dir = Path(self.temp.name) / playlist_name
+        output_dir.mkdir()
+        keep_mkv = output_dir / 'Live Show.live123.mkv'
+        keep_other = output_dir / 'Other Video.other99.part'
+        remove_part = output_dir / 'Live Show.live123.f299.mp4.part'
+        remove_frag = output_dir / 'Live Show.live123.f140.m4a.part-Frag42'
+        remove_ytdl = output_dir / 'Live Show.live123.ytdl'
+        for file_path in (keep_mkv, keep_other, remove_part, remove_frag, remove_ytdl):
+            file_path.write_bytes(b'data')
+
+        path = self.write_meta('live_pl.json', {
+            'id': 'live123',
+            'title': 'Live Show',
+            'webpage_url': 'https://www.youtube.com/watch?v=live123',
+            'live_status': 'is_live',
+            'playlist_title': playlist_name,
+            'playlist_index': 3,
+            'playlist_webpage_url': 'https://www.youtube.com/playlist?list=PLlive',
+        })
+        vod_meta = {
+            'id': 'live123',
+            'title': 'Live Show',
+            'webpage_url': 'https://www.youtube.com/watch?v=live123',
+            'live_status': 'was_live',
+        }
+        video = Video(str(path))
+        statuses = []
+        original_cwd = os.getcwd()
+        os.chdir(self.temp.name)
+        self.addCleanup(os.chdir, original_cwd)
+        with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(SubprocessRunner, 'run', side_effect=[(1, 'ERROR: stream ended'), (0, 'vod ok')]) as run, \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(vod_meta, 0, '')):
+            ok, err = YTDLManager.download_video(video, status_callback=statuses.append)
+
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertFalse(path.exists())
+        self.assertEqual(statuses, ['download_vod_after_live'])
+        self.assertEqual(run.call_count, 2)
+        vod_args = run.call_args_list[1].args[0]
+        self.assertIn('--no-continue', vod_args)
+        self.assertIn('--embed-subs', vod_args)
+        self.assertNotIn('--live-from-start', vod_args)
+        self.assertTrue(any('%(playlist_index)s' in arg for arg in vod_args))
+        self.assertTrue(any('Saved Show' in arg for arg in vod_args))
+        self.assertTrue(keep_mkv.exists())
+        self.assertTrue(keep_other.exists())
+        self.assertFalse(remove_part.exists())
+        self.assertFalse(remove_frag.exists())
+        self.assertFalse(remove_ytdl.exists())
+
+    def test_live_download_waits_briefly_during_post_live_then_downloads_vod(self):
+        path = self.write_meta('post.json', {
+            'id': 'live456',
+            'title': 'Post Live Transition',
+            'webpage_url': 'https://www.youtube.com/watch?v=live456',
+            'live_status': 'is_live',
+        })
+        video = Video(str(path))
+        statuses = []
+        waits = []
+        probes = [
+            ({'id': 'live456', 'title': 'Post Live Transition', 'webpage_url': 'https://www.youtube.com/watch?v=live456', 'live_status': 'post_live', 'formats': []}, 0, ''),
+            ({'id': 'live456', 'title': 'Post Live Transition', 'webpage_url': 'https://www.youtube.com/watch?v=live456', 'live_status': 'was_live', 'formats': []}, 0, ''),
+        ]
+        with mock.patch.object(Config, 'LIVE_POST_END_POLL_INTERVALS', (0.01, 0.02)), \
+                mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(YTDLManager, '_wait_cancellable', side_effect=lambda s, _: waits.append(s) or False), \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', side_effect=probes), \
+                mock.patch.object(SubprocessRunner, 'run', side_effect=[(1, 'ERROR: ended'), (0, 'done')]) as run:
+            ok, err = YTDLManager.download_video(video, status_callback=statuses.append)
+
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(waits, [0.01])
+        self.assertEqual(statuses, ['waiting_live_end', 'download_vod_after_live'])
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse(path.exists())
+
+    def test_live_download_processing_timeout_keeps_queue_as_post_live_without_discord_report(self):
+        path = self.write_meta('still_processing.json', {
+            'id': 'live789',
+            'title': 'Still Processing',
+            'webpage_url': 'https://www.youtube.com/watch?v=live789',
+            'live_status': 'is_live',
+        })
+        video = Video(str(path))
+        post_live_meta = {
+            'id': 'live789',
+            'title': 'Still Processing',
+            'webpage_url': 'https://www.youtube.com/watch?v=live789',
+            'live_status': 'post_live',
+            'formats': [],
+        }
+        with mock.patch.object(Config, 'LIVE_POST_END_POLL_INTERVALS', (0.01, 0.02)), \
+                mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(YTDLManager, '_wait_cancellable', return_value=False), \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(post_live_meta, 0, '')), \
+                mock.patch.object(SubprocessRunner, 'run', return_value=(1, 'ERROR: This live event has ended.')), \
+                mock.patch.object(YTDL.Logger, 'report_error', wraps=YTDL.Logger.report_error) as report, \
+                mock.patch.object(YTDL.requests, 'post') as post:
+            ok, err = YTDLManager.download_video(video)
+
+        self.assertFalse(ok)
+        self.assertIn(YTDL.LiveStreamEndedError.reason_title_zh_tw, err)
+        self.assertTrue(path.exists())
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['live_status'], 'post_live')
+        self.assertFalse(saved['is_live'])
+        self.assertIsInstance(report.call_args.kwargs['ctx'].exception, YTDL.LiveStreamEndedError)
+        self.assertFalse(report.call_args.kwargs['ctx'].exception.report)
+        post.assert_not_called()
+
+    def test_live_download_unarchived_or_privated_on_end_reports_specific_error_without_discord(self):
+        cases = [
+            ('ERROR: [youtube] live1: Video unavailable. This live stream recording is not available.', YTDL.LiveStreamRecordingUnavailableError),
+            ('ERROR: [youtube] live1: Private video.', YTDL.PrivateVideoError),
+        ]
+        for error_line, expected_cls in cases:
+            with self.subTest(expected_cls=expected_cls.__name__):
+                path = self.write_meta('terminal.json', {
+                    'id': 'live1',
+                    'title': 'Terminal Live',
+                    'webpage_url': 'https://www.youtube.com/watch?v=live1',
+                    'live_status': 'is_live',
+                })
+                video = Video(str(path))
+                with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                        mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(None, 1, error_line)), \
+                        mock.patch.object(SubprocessRunner, 'run', return_value=(1, 'ERROR: interrupted')), \
+                        mock.patch.object(YTDL.Logger, 'report_error', wraps=YTDL.Logger.report_error) as report, \
+                        mock.patch.object(YTDL.requests, 'post') as post:
+                    ok, err = YTDLManager.download_video(video)
+                self.assertFalse(ok)
+                self.assertIn(expected_cls.reason_title_zh_tw, err)
+                self.assertIsInstance(report.call_args.kwargs['ctx'].exception, expected_cls)
+                self.assertFalse(report.call_args.kwargs['ctx'].exception.report)
+                post.assert_not_called()
+
+    def test_live_download_still_live_on_failure_reports_original_error(self):
+        path = self.write_meta('still_live.json', {
+            'id': 'live1',
+            'title': 'Still Live',
+            'webpage_url': 'https://www.youtube.com/watch?v=live1',
+            'live_status': 'is_live',
+        })
+        video = Video(str(path))
+        live_meta = {
+            'id': 'live1',
+            'title': 'Still Live',
+            'webpage_url': 'https://www.youtube.com/watch?v=live1',
+            'live_status': 'is_live',
+        }
+        with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(live_meta, 0, '')), \
+                mock.patch.object(SubprocessRunner, 'run', return_value=(1, 'ERROR: HTTP Error 500: Server Error')) as run, \
+                mock.patch.object(YTDL.Logger, 'report_error', return_value='ERR-ORIG') as report:
+            ok, err = YTDLManager.download_video(video)
+        self.assertFalse(ok)
+        self.assertIn('HTTP Error 500', err)
+        self.assertEqual(run.call_count, 1)
+        report.assert_called_once()
+
+    def test_stale_or_post_live_queued_item_refreshes_before_downloading(self):
+        stale_path = self.write_meta('stale_live.json', {
+            'id': 'stale1',
+            'title': 'Stale Live',
+            'webpage_url': 'https://www.youtube.com/watch?v=stale1',
+            'live_status': 'is_live',
+        })
+        old_mtime = stale_path.stat().st_mtime - (Config.LIVE_META_STALE_SECONDS + 10)
+        os.utime(stale_path, (old_mtime, old_mtime))
+        refreshed_vod = {
+            'id': 'stale1',
+            'title': 'Stale Live',
+            'webpage_url': 'https://www.youtube.com/watch?v=stale1',
+            'live_status': 'was_live',
+        }
+        statuses = []
+        with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(refreshed_vod, 0, '')), \
+                mock.patch.object(SubprocessRunner, 'run', return_value=(0, 'ok')) as run:
+            ok, err = YTDLManager.download_video(Video(str(stale_path)), status_callback=statuses.append)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(statuses, ['download_vod_after_live'])
+        self.assertNotIn('--live-from-start', run.call_args.args[0])
+        self.assertIn('--embed-subs', run.call_args.args[0])
+
+        post_live_path = self.write_meta('queued_post_live.json', {
+            'id': 'post1',
+            'title': 'Queued Post Live',
+            'webpage_url': 'https://www.youtube.com/watch?v=post1',
+            'live_status': 'post_live',
+        })
+        post_live_empty = {
+            'id': 'post1',
+            'title': 'Queued Post Live',
+            'webpage_url': 'https://www.youtube.com/watch?v=post1',
+            'live_status': 'post_live',
+            'formats': [],
+        }
+        with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(post_live_empty, 0, '')), \
+                mock.patch.object(YTDLManager, '_wait_cancellable') as wait, \
+                mock.patch.object(SubprocessRunner, 'run') as run, \
+                mock.patch.object(YTDL.Logger, 'report_error', wraps=YTDL.Logger.report_error) as report:
+            ok, err = YTDLManager.download_video(Video(str(post_live_path)))
+        self.assertFalse(ok)
+        self.assertIn(YTDL.LiveStreamEndedError.reason_title_zh_tw, err)
+        wait.assert_not_called()
+        run.assert_not_called()
+        self.assertIsInstance(report.call_args.kwargs['ctx'].exception, YTDL.LiveStreamEndedError)
+        self.assertFalse(report.call_args.kwargs['ctx'].exception.report)
+
+    def test_live_post_end_wait_observes_cancellation(self):
+        path = self.write_meta('cancel_wait.json', {
+            'id': 'livecancel',
+            'title': 'Cancel Wait',
+            'webpage_url': 'https://www.youtube.com/watch?v=livecancel',
+            'live_status': 'is_live',
+        })
+        cancel = threading.Event()
+
+        def cancel_during_wait(seconds, event):
+            event.set()
+            return True
+
+        with mock.patch.object(Config, 'LIVE_POST_END_POLL_INTERVALS', (10.0, 20.0)), \
+                mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                mock.patch.object(YTDLManager, '_probe_video_metadata', return_value=(None, 1, 'ERROR: This live event has ended.')), \
+                mock.patch.object(YTDLManager, '_wait_cancellable', side_effect=cancel_during_wait), \
+                mock.patch.object(SubprocessRunner, 'run', return_value=(1, 'ERROR: ended')):
+            ok, err = YTDLManager.download_video(Video(str(path)), cancel_event=cancel)
+        self.assertFalse(ok)
+        self.assertEqual(err, 'Download cancelled.')
+        self.assertTrue(path.exists())
+
+    def test_run_batch_reports_live_progress_phases(self):
+        self.write_meta('live_batch.json', {
+            'id': 'livebatch',
+            'title': 'Live Batch',
+            'webpage_url': 'https://www.youtube.com/watch?v=livebatch',
+            'live_status': 'is_live',
+        })
+        events = []
+
+        def fake_download(video, cancel_event=None, status_callback=None):
+            if status_callback:
+                status_callback('waiting_live_end')
+                status_callback('download_vod_after_live')
+            return True, None
+
+        with mock.patch.object(YTDLManager, 'download_video', side_effect=fake_download):
+            result = YTDLManager.run_batch(progress_callback=lambda *args: events.append(args))
+        self.assertEqual(result.successful, 1)
+        self.assertEqual(events, [
+            ('download_live', 1, 1, 'Live Batch'),
+            ('waiting_live_end', 1, 1, 'Live Batch'),
+            ('download_vod_after_live', 1, 1, 'Live Batch'),
+        ])
+
 
 class ProcessAndProductionTests(unittest.TestCase):
     def run_heartbeat_timeline(self, *, duration, heartbeat_seconds=0.5, output_events=()):
@@ -557,6 +848,39 @@ class ProcessAndProductionTests(unittest.TestCase):
                 self.assertEqual(list(Path(temp).rglob('__pycache__')), [])
                 self.assertEqual(list(Path(temp).rglob('*.pyc')), [])
 
+    def test_graceful_interrupt_waits_for_clean_exit_and_falls_back_to_terminate(self):
+        process = mock.Mock(pid=456, stdin=None, returncode=0)
+        process.stdout = io.StringIO('')
+        process.stderr = io.StringIO('')
+        polls = iter([None, None, 0])
+        process.poll.side_effect = lambda: next(polls, 0)
+        with mock.patch.object(Config, 'LIVE_STOP_GRACE_SECONDS', 5.0), \
+                mock.patch.object(YTDL.subprocess, 'Popen', return_value=process), \
+                mock.patch.object(YTDL.time, 'sleep', side_effect=[KeyboardInterrupt(), None]), \
+                mock.patch.object(SubprocessRunner, '_terminate_process_tree') as terminate, \
+                mock.patch.object(YTDL.sys, 'stdout', None), \
+                mock.patch.object(YTDL.sys, 'stderr', None):
+            with self.assertRaises(KeyboardInterrupt):
+                SubprocessRunner.run(['fake-live'], graceful_interrupt=True)
+        terminate.assert_not_called()
+
+        stuck = mock.Mock(pid=789, stdin=None, returncode=-9)
+        stuck.stdout = io.StringIO('')
+        stuck.stderr = io.StringIO('')
+        stuck.poll.return_value = None
+        clock = iter([0.0, 0.0, 0.0, 0.1, 2.0])
+        with mock.patch.object(Config, 'LIVE_STOP_GRACE_SECONDS', 1.0), \
+                mock.patch.object(YTDL.subprocess, 'Popen', return_value=stuck), \
+                mock.patch.object(YTDL.time, 'monotonic', side_effect=lambda: next(clock, 2.0)), \
+                mock.patch.object(YTDL.time, 'sleep', side_effect=[KeyboardInterrupt(), None, None]), \
+                mock.patch.object(SubprocessRunner, '_terminate_process_tree') as terminate, \
+                mock.patch.object(YTDL.sys, 'stdout', None), \
+                mock.patch.object(YTDL.sys, 'stderr', None):
+            with self.assertRaises(KeyboardInterrupt):
+                SubprocessRunner.run(['fake-live'], graceful_interrupt=True)
+        terminate.assert_called_once_with(stuck)
+        stuck.wait.assert_called_once_with(timeout=5)
+
 
 class GuiLifecycleTests(unittest.TestCase):
     @classmethod
@@ -695,6 +1019,20 @@ class GuiLifecycleTests(unittest.TestCase):
         self.assertIn('2', summary_body)
         self.assertIn('ERR-000003', summary_body)
         self.assertIn('ERR-000004', summary_body)
+
+    def test_batch_progress_displays_live_and_post_end_statuses(self):
+        app = self.make_app()
+        expected = {
+            'download_live': self.gui.UI_TEXT['status_downloading_live'].format(i=1, total=2, title='Stream'),
+            'waiting_live_end': self.gui.UI_TEXT['status_waiting_live_end'].format(i=1, total=2, title='Stream'),
+            'download_vod_after_live': self.gui.UI_TEXT['status_downloading_vod_after_live'].format(i=1, total=2, title='Stream'),
+            'download': self.gui.UI_TEXT['status_downloading'].format(i=1, total=2, title='Stream'),
+        }
+        for phase, message in expected.items():
+            with self.subTest(phase=phase):
+                app._on_batch_progress(phase, 1, 2, 'Stream')
+                app._process_ui_events()
+                self.assertEqual(app.status_var.set.call_args.args[0], message)
 
 
 class ErrorReportingTests(unittest.TestCase):
@@ -881,6 +1219,10 @@ class ErrorReportingTests(unittest.TestCase):
             ("ERROR: [youtube] abc: Join this channel to get access to members-only content", YTDL.PremiumRequiredError),
             ("ERROR: [youtube] abc: The uploader has not made this video available in your country", YTDL.GeoRestrictedError),
             ("ERROR: [youtube] abc: This live event will begin in 2 hours.", YTDL.LiveEventNotStartedError),
+            ("ERROR: [youtube] abc: This live event has ended.", YTDL.LiveStreamEndedError),
+            ("ERROR: [youtube] abc: Video is in Post-Live Manifestless mode.", YTDL.LiveStreamEndedError),
+            ("ERROR: [youtube] abc: Video unavailable. This live stream recording is not available.", YTDL.LiveStreamRecordingUnavailableError),
+            ("ERROR: [youtube] abc: The channel is not currently live", YTDL.ChannelNotLiveError),
             ("ERROR: [youtube] abc: Sign in to confirm you\u2019re not a bot", YTDL.BotCheckError),
             ("ERROR: unable to download video data: HTTP Error 429: Too Many Requests", YTDL.NetworkDownloadError),
             ("ERROR: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)", YTDL.NetworkDownloadError),

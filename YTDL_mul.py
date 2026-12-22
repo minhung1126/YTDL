@@ -28,6 +28,9 @@ UI_TEXT = {
     "status_processing_meta_item": "正在取得元數據 ({i}/{total}): {title}... | Fetching metadata ({i}/{total}): {title}...",
     "status_meta_done": "元數據處理完畢，開始下載... | Metadata processed. Starting downloads...",
     "status_downloading": "正在下載 ({i}/{total}): {title}... | Downloading ({i}/{total}): {title}...",
+    "status_downloading_live": "正在從頭下載直播 ({i}/{total}): {title}... | Downloading live from start ({i}/{total}): {title}...",
+    "status_waiting_live_end": "直播已結束，等待回放就緒 ({i}/{total}): {title}... | Live ended; waiting for replay ({i}/{total}): {title}...",
+    "status_downloading_vod_after_live": "直播已結束，改下載完整回放 ({i}/{total}): {title}... | Live ended; downloading VOD replay ({i}/{total}): {title}...",
     "status_all_done": "所有下載已完成！可開始新一輪任務。 | All downloads complete! Ready for next session.",
     "status_batch_done": "本次成功 {successful} 個，失敗 {failed} 個，仍待處理 {remaining} 個。 | Successful: {successful}; failed: {failed}; pending: {remaining}.",
     "status_batch_cancelled": "已停止；本次成功 {successful} 個，失敗 {failed} 個，仍待處理 {remaining} 個。 | Stopped; successful: {successful}; failed: {failed}; pending: {remaining}.",
@@ -424,7 +427,13 @@ class ClipboardWatcherApp:
         self.download_thread.start()
 
     def _on_batch_progress(self, phase, current, total, title):
-        key = "status_processing_meta_item" if phase == "metadata" else "status_downloading"
+        phase_keys = {
+            "metadata": "status_processing_meta_item",
+            "download_live": "status_downloading_live",
+            "waiting_live_end": "status_waiting_live_end",
+            "download_vod_after_live": "status_downloading_vod_after_live",
+        }
+        key = phase_keys.get(phase, "status_downloading")
         self._post_ui_event("status", UI_TEXT[key].format(
             i=current, total=total, title=str(title)[:40],
         ))

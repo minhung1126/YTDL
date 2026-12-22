@@ -161,6 +161,103 @@ class PreferredFormatSelectorTests(unittest.TestCase):
         self.assertEqual(args[format_index + 1], "315+251")
         self.assertNotIn("-S", args)
 
+    def test_live_selector_prefers_from_start_formats_over_higher_res_live_edge(self):
+        formats = [
+            {**video("315", "vp9", 2160), "is_from_start": False},
+            {**self.opus, "is_from_start": False},
+            {**video("299", "avc1.64002a", 1080), "is_from_start": True},
+            {**self.m4a, "is_from_start": True},
+        ]
+
+        self.assertEqual(
+            PreferredFormatSelector.select(formats, prefer_from_start=True),
+            "299+140",
+        )
+        self.assertEqual(
+            PreferredFormatSelector.select(formats, prefer_from_start=False),
+            "315+251",
+        )
+
+    def test_live_selector_never_mixes_from_start_video_with_live_edge_audio(self):
+        formats = [
+            {**video("315", "vp9", 1080), "is_from_start": True},
+            {**self.opus, "is_from_start": False},
+            {**self.m4a, "is_from_start": True},
+        ]
+
+        self.assertIsNone(PreferredFormatSelector.select(formats, prefer_from_start=True))
+
+    def test_live_video_download_arguments_enable_from_start_and_safe_fallbacks(self):
+        def build_args(metadata):
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8", delete=False) as handle:
+                json.dump(metadata, handle)
+                meta_path = handle.name
+            try:
+                return Video(meta_path).get_download_args()
+            finally:
+                os.remove(meta_path)
+
+        live_with_pair = build_args({
+            "id": "live1",
+            "webpage_url": "https://www.youtube.com/watch?v=live1",
+            "title": "Live with pair",
+            "live_status": "is_live",
+            "formats": [
+                {**video("299", "avc1.64002a", 1080), "is_from_start": True},
+                {**self.m4a, "is_from_start": True},
+                {**video("315", "vp9", 2160), "is_from_start": False},
+                {**self.opus, "is_from_start": False},
+            ],
+        })
+        self.assertEqual(live_with_pair[live_with_pair.index("-f") + 1], "299+140/bv*+ba/b")
+        self.assertIn("-S", live_with_pair)
+        self.assertIn("--live-from-start", live_with_pair)
+        self.assertIn("--hls-use-mpegts", live_with_pair)
+        self.assertEqual(live_with_pair[live_with_pair.index("--fragment-retries") + 1], "10")
+        self.assertEqual(live_with_pair[live_with_pair.index("--remux-video") + 1], "mkv")
+        self.assertEqual(live_with_pair[live_with_pair.index("--concurrent-fragments") + 1], "4")
+        self.assertNotIn("--embed-subs", live_with_pair)
+        self.assertNotIn("--no-part", live_with_pair)
+
+        live_hls_only = build_args({
+            "id": "live2",
+            "webpage_url": "https://www.youtube.com/watch?v=live2",
+            "title": "Live HLS only",
+            "is_live": True,
+            "formats": [
+                {
+                    "format_id": "96",
+                    "vcodec": "avc1.640028",
+                    "acodec": "mp4a.40.2",
+                    "height": 1080,
+                    "protocol": "m3u8",
+                    "is_from_start": True,
+                }
+            ],
+        })
+        self.assertEqual(live_hls_only[live_hls_only.index("-f") + 1], "bv*+ba/b")
+        self.assertIn("--live-from-start", live_hls_only)
+        self.assertIn("--hls-use-mpegts", live_hls_only)
+        self.assertNotIn("--embed-subs", live_hls_only)
+
+        was_live_vod = build_args({
+            "id": "vod1",
+            "webpage_url": "https://www.youtube.com/watch?v=vod1",
+            "title": "Ended live VOD",
+            "live_status": "was_live",
+            "formats": [
+                video("315", "vp9", 2160),
+                self.opus,
+            ],
+        })
+        self.assertEqual(was_live_vod[was_live_vod.index("-f") + 1], "315+251")
+        self.assertNotIn("-S", was_live_vod)
+        self.assertNotIn("--live-from-start", was_live_vod)
+        self.assertNotIn("--hls-use-mpegts", was_live_vod)
+        self.assertNotIn("--remux-video", was_live_vod)
+        self.assertIn("--embed-subs", was_live_vod)
+        self.assertEqual(was_live_vod[was_live_vod.index("--concurrent-fragments") + 1], "8")
+
 
 class UpdaterReliabilityTests(unittest.TestCase):
     def setUp(self):

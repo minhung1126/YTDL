@@ -32,6 +32,7 @@ YTDL 的目標是把下載流程做成「貼上網址即可開始」：先取得
 | MKV 封裝 | 影片與音訊合併為 MKV，並嘗試內嵌字幕、縮圖及中繼資料。 |
 | 全部字幕 | 要求 yt-dlp 取得所有可用字幕，排除 `live_chat`，並嵌入輸出檔。是否有字幕仍取決於影片來源。 |
 | 播放清單整理 | 播放清單／頻道會建立子資料夾；單支影片直接存到目前工作資料夾。 |
+| 直播從頭下載 | 偵測到進行中直播或 `post_live` 狀態時自動加入 `--live-from-start` 並優先挑選 `is_from_start` 格式；結束後自動封裝 MKV 或改下載完整回放。 |
 | 中斷後續作 | 網址先保存到 `meta/` 的待處理佇列；即使尚未完成中繼資料擷取也能續作。重啟時可選擇繼續、保留稍後處理或明確捨棄。 |
 | 啟動維護 | 每次啟動會檢查程式更新、yt-dlp nightly、可攜式 Deno 及 FFmpeg／FFprobe。GUI 透過背景工作執行維護，主視窗可回應操作與取消。 |
 | 自動補齊 Python 套件 | 缺少 `requests` 時核心程式會透過 `pip` 安裝；GUI 缺少 `pyperclip` 時也會自動安裝。 |
@@ -243,6 +244,22 @@ python -B YTDL_mul.py
 
 下載播放清單項目時，程式使用已保存的影片網址重新擷取該影片，並保留播放清單名稱、識別碼、網址、索引及其他取得到的播放清單欄位，設定專輯／曲目相關中繼資料。續作時不會因播放清單重新排序而改下載同一索引下的其他影片。各播放器顯示方式仍取決於 MKV 支援度與播放器本身。
 
+### 直播下載與結束處理
+
+擷取中繼資料時會一併帶入 `--live-from-start`，讓 yt-dlp 揭露可從頭下載的直播格式（`is_from_start: true`）；一般已結束或非直播影片不受影響。
+
+當影片的 `live_status`（或備援布林欄位 `is_live`）顯示為 `is_live` 或 `post_live` 時，程式會切換到直播模式：
+
+- **從頭下載與格式回退**：優先依既有規則從標記 `is_from_start: true` 的影音格式中挑選配對，並保留 `bv*+ba/b` 回退避免直播清單變動或缺少對應軌時失敗。
+- **穩定封裝參數**：啟用 `--live-from-start`、`--hls-use-mpegts`、`--remux-video mkv`，並改用較保守的 `--concurrent-fragments 4` 與有限的 `--fragment-retries 10`；直播期間略過 `--embed-subs`，避免即時字幕／聊天室軌影響錄製與收尾。
+- **直播結束處理**：
+  - 直播正常結束且 yt-dlp 成功退出時，直接封裝成 MKV 並移除佇列項目。
+  - 若下載中因直播切換狀態而中斷，程式會重新探測最新狀態；轉為 `was_live` / `not_live` 時會保留原本的播放清單中繼資料並自動改以一般 VOD 模式（含 `--no-continue` 與字幕內嵌）下載完整回放，成功後清理該影片遺留的 `.part`、`.part-Frag*` 與 `.ytdl` 暫存檔。
+  - 若處於剛結束的 `post_live` 處理期，會在可取消的有限等待（預設 15 秒與 30 秒）內重新探測；仍未就緒時保留佇列並標記為 `post_live`，不送出遠端錯誤回報。
+  - 對於未保留回放（`This live stream recording is not available`）、私人／移除、或頻道 `/live` 目前未開播（`The channel is not currently live`）等預期狀況，會直接顯示對應的繁體中文說明且不送出遠端錯誤回報。
+  - 佇列中已過期（超過 `LIVE_META_STALE_SECONDS`）或標記為 `post_live` 的項目，下載前會先重新探測狀態。
+- **CLI 安全中斷**：在命令列按下單次 `Ctrl+C` 時，會先等待最多 `LIVE_STOP_GRACE_SECONDS`（預設 15 秒）讓 yt-dlp 完成直播收尾；若再次按下 `Ctrl+C` 或逾時，才會強制終止程序樹。
+
 ## 啟動維護、更新與可攜式依賴
 
 命令列與 GUI 共用同一段啟動維護邏輯：
@@ -397,6 +414,11 @@ vYYYY.MM.DD.NN
 | `FFMPEG_MIN_BUILD_DATE` | 可接受的 FFmpeg／FFprobe 最低 build 日期，格式為 `YYYYMMDD`。 |
 | `DISCORD_REPORT_ENDPOINT` | Discord 錯誤回報中繼端點；目前為 `https://webhook.ymin.io/discord`。 |
 | `CONCURRENT_FRAGMENTS` | 傳給 yt-dlp 的同時分段下載數（`-N`）；目前為 `8`。 |
+| `LIVE_CONCURRENT_FRAGMENTS` | 直播模式下的同時分段下載數（`-N`）；目前為 `4`。 |
+| `LIVE_FRAGMENT_RETRIES` | 直播模式下的有限分段重試次數；目前為 `10`。 |
+| `LIVE_META_STALE_SECONDS` | 直播佇列項目重新探測狀態前的過期門檻；目前為 `60` 秒。 |
+| `LIVE_POST_END_POLL_INTERVALS` | 直播剛結束進入 `post_live` 處理期時的有限等待間隔；目前為 `(15.0, 30.0)` 秒。 |
+| `LIVE_STOP_GRACE_SECONDS` | CLI 按下單次 `Ctrl+C` 停止直播時等待 yt-dlp 收尾的寬限時間；目前為 `15` 秒。 |
 | `PROGRESS_BAR_SECONDS` | 傳給 yt-dlp 的進度更新間隔；目前為 `2` 秒。 |
 | `SUBPROCESS_HEARTBEAT_SECONDS` | 外部程序輸出狀態的檢查間隔與無輸出警告門檻；目前為 `60` 秒。有近期輸出的 heartbeat 使用 `DEBUG` 等級，預設不顯示。 |
 
@@ -424,7 +446,7 @@ git push origin v2026.07.22.02
 
 - 這不是通用網站下載器；目前只驗證並接受特定的 YouTube／YouTube Music／YouTube NoCookie 網址結構。
 - 沒有命令列選項或 GUI 設定面板可選 MP3、MP4、指定解析度、下載目錄、Cookie、Proxy 或登入帳號；輸出策略固定為上述 MKV 流程。
-- 私人影片、付費會員內容、年齡限制、地區限制、直播內容與 YouTube 的反自動化機制，可能令下載無法完成。Deno 是輔助 runtime，不是保證繞過存取限制的方法。
+- 私人影片、付費會員內容、年齡限制、地區限制、未開播／未保留回放的直播內容與 YouTube 的反自動化機制，可能令下載無法完成。若直播未開啟 DVR，YouTube 僅會提供當下之後的片段，無法回溯至開播起點。Deno 是輔助 runtime，不是保證繞過存取限制的方法。
 - 播放清單與頻道可能很大，程式會先抓取中繼資料再開始下載；請預留足夠的網路流量、時間與磁碟空間。
 - GUI 的剪貼簿偵測依賴 `pyperclip` 與作業系統剪貼簿權限；遠端桌面、安全軟體或特殊剪貼簿工具可能影響偵測。
 - Windows 以外環境未列為支援目標，尤其 Deno 可攜式自動安裝會失敗；若要在其他作業系統使用，請自行管理 yt-dlp、Deno、FFmpeg／FFprobe，並測試相容性。
