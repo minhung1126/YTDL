@@ -595,6 +595,10 @@ def _config_value(YTDL_module, name, default=None):
 
 
 def _portable_target_dir(YTDL_module) -> str:
+    config = getattr(YTDL_module, "Config", YTDL_module)
+    get_yt_dlp_dir = getattr(config, "get_yt_dlp_dir", None)
+    if callable(get_yt_dlp_dir):
+        return os.path.abspath(get_yt_dlp_dir())
     executable = _config_value(YTDL_module, "EXECUTABLE", "yt-dlp")
     yt_dlp_path = shutil.which(executable)
     if yt_dlp_path:

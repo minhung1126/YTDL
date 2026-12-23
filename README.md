@@ -77,7 +77,7 @@ python -m pip install --upgrade yt-dlp
 yt-dlp --version
 ```
 
-若第二行顯示找不到 `yt-dlp`，請關閉並重新開啟 PowerShell，確認 Python 的 Scripts 目錄已在 `PATH` 中。也可依 [yt-dlp 安裝文件](https://github.com/yt-dlp/yt-dlp#installation) 使用其官方提供的安裝方式；重點是此專案執行時必須能找到 `yt-dlp` 指令。
+若第二行顯示找不到 `yt-dlp`，請關閉並重新開啟 PowerShell，確認 Python 的 Scripts 目錄已在 `PATH` 中。也可依 [yt-dlp 安裝文件](https://github.com/yt-dlp/yt-dlp#installation) 使用其官方提供的獨立 binary（`yt-dlp.exe`）；若希望啟動時自動更新 yt-dlp nightly，建議使用獨立 binary（可放在程式資料夾、`PATH` 上，或透過 `YTDL_YT_DLP_PATH` 指定檔案／資料夾）。
 
 ### 首次執行的網路與權限提示
 
@@ -291,7 +291,7 @@ flowchart TD
 
 | 元件 | 維護方式 | 安裝／檢查位置 |
 | --- | --- | --- |
-| yt-dlp | 每次啟動執行 `yt-dlp --update-to nightly`；失敗僅記錄錯誤。 | 必須先能由 `PATH` 執行。 |
+| yt-dlp | 依 `YTDL_YT_DLP_PATH` → 程式資料夾 → `PATH` 的順序解析（同時有 `pip` 版與獨立 binary 時會自動跳過 `pip` 啟動器並優先使用獨立 binary）。對獨立 binary 執行 `<binary> --update-to nightly`；若僅找到 `pip` 版則略過自我更新且不會動到 `pip`。 | 建議使用獨立 binary；解析結果會統一用於更新、下載、中繼資料擷取與 Deno／FFmpeg 目錄。 |
 | Deno | 確認版本完全等於 `Config.DENO_VERSION`；否則下載 Windows x64 可攜版。 | 與 `yt-dlp.exe` 同一資料夾，檔名 `deno.exe`。 |
 | FFmpeg / FFprobe | 確認兩個檔案都可執行，且 build 日期不低於設定門檻；否則下載 latest build。 | 與 `yt-dlp.exe` 同一資料夾，檔名 `yt-dlp-ffmpeg.exe`、`yt-dlp-ffprobe.exe`。 |
 
@@ -302,7 +302,7 @@ flowchart TD
 新版更新器支援合作式取消：下載或驗證階段可以停止，已開始替換時會先完成替換或還原再退出。舊版更新器則使用有逾時的執行方式，避免因不支援取消協定而無限等待。
 
 > [!WARNING]
-> `yt-dlp --update-to nightly` 是否可更新取決於您當初安裝 yt-dlp 的方式。若以 pip 安裝而更新失敗，請手動執行 `python -m pip install --upgrade yt-dlp`。程式不會自動把 yt-dlp 安裝到系統中。
+> 若本機同時安裝了 `pip` 版與獨立 binary 的 `yt-dlp`，程式會自動選用獨立 binary 執行更新、下載與決定可攜式 Deno／FFmpeg 目錄，不會觸碰 `pip`；若只有 `pip` 版而沒有獨立 binary，程式會略過 `yt-dlp` 自我更新並記錄警告（仍可嘗試以該版本下載），您可改用 `python -m pip install --upgrade yt-dlp` 手動更新，或另外放置獨立 binary 並設定 `YTDL_YT_DLP_PATH`。程式不會自動把 yt-dlp 安裝到系統中。
 
 ## 中斷續傳與暫存檔
 
@@ -340,7 +340,7 @@ flowchart TD
 | `Executable not found: yt-dlp` | 安裝或重新安裝 yt-dlp：`python -m pip install --upgrade yt-dlp`；重開 PowerShell 後確認 `yt-dlp --version` 可執行。 |
 | 啟動時自動安裝套件失敗 | 檢查 Python、pip、網路與寫入權限；可手動執行 `python -m pip install requests pyperclip`。CLI 只需要 `requests`，GUI 另需要 `pyperclip`。 |
 | FFmpeg／Deno 修復失敗 | 檢查是否能連上 GitHub、是否有寫入 yt-dlp 所在資料夾的權限，以及防毒是否隔離 `.exe`。即使修復失敗，程式仍可能嘗試下載，但合併與嵌入功能可能失效。 |
-| yt-dlp nightly 更新失敗 | 手動執行 `python -m pip install --upgrade yt-dlp`，或依 yt-dlp 官方安裝方式更新。 |
+| yt-dlp nightly 更新被略過或失敗 | 若本機只有 `pip` 版，程式會刻意略過自我更新而不碰 `pip`；可改手動執行 `python -m pip install --upgrade yt-dlp`，或改用獨立 binary 並確認其位於程式資料夾、`PATH` 或 `YTDL_YT_DLP_PATH` 所指位置。 |
 | 顯示 `Invalid URL` | 請貼上本文件「接受的網址」中列出的完整 YouTube 網址；搜尋頁、頻道首頁以外的任意頁面與非 YouTube 網址會被拒絕。 |
 | 私人、年齡限制、會員專屬或已刪除影片 | 程式會分別辨識常見訊息；需要登入、年齡驗證或會員權限的內容不保證可下載。此專案目前沒有提供 Cookie／帳號登入設定介面。 |
 | 沒有字幕、縮圖或最高解析度 | 來源本身可能未提供；檢查相同影片在 YouTube 的可用內容，並確認 FFmpeg 可用。 |
@@ -410,6 +410,7 @@ vYYYY.MM.DD.NN
 | 設定 | 作用 |
 | --- | --- |
 | `YT_DLP_VERSION_CHANNEL` | yt-dlp 更新頻道；目前為 `nightly`。 |
+| `YT_DLP_PATH_ENV` | 指定 yt-dlp 執行檔或資料夾的環境變數名稱；目前為 `YTDL_YT_DLP_PATH`。 |
 | `DENO_VERSION` | 要求的可攜式 Deno 版本。 |
 | `FFMPEG_MIN_BUILD_DATE` | 可接受的 FFmpeg／FFprobe 最低 build 日期，格式為 `YYYYMMDD`。 |
 | `DISCORD_REPORT_ENDPOINT` | Discord 錯誤回報中繼端點；目前為 `https://webhook.ymin.io/discord`。 |

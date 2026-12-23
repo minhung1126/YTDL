@@ -867,6 +867,23 @@ class UpdaterErrorReportingTests(unittest.TestCase):
             self.assertEqual(exited.exception.code, 0)
             update.assert_called_once_with("https://legacy.invalid/hook", temp)
 
+    def test_portable_target_dir_delegates_to_config_get_yt_dlp_dir(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("YTDL_TEST_TMPDIR")) as temp:
+            preferred = os.path.join(temp, "standalone")
+            fallback = os.path.join(temp, "pip_bin", "yt-dlp")
+            module = SimpleNamespace(Config=SimpleNamespace(get_yt_dlp_dir=lambda: preferred))
+            with mock.patch.object(self_update.shutil, "which", return_value=fallback) as which:
+                self.assertEqual(self_update._portable_target_dir(module), os.path.abspath(preferred))
+            which.assert_not_called()
+
+            legacy_module = SimpleNamespace(Config=SimpleNamespace(EXECUTABLE="yt-dlp", _APP_DIR=temp))
+            with mock.patch.object(self_update.shutil, "which", return_value=fallback) as which:
+                self.assertEqual(
+                    self_update._portable_target_dir(legacy_module),
+                    os.path.dirname(os.path.abspath(fallback)),
+                )
+            which.assert_called_once_with("yt-dlp")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ import logging
 import io
 import time
 import tempfile
+import zipfile
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Any, Tuple, List, Optional, Dict, Callable
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from collections import deque
 
 # --- App Versioning ---
-__version__ = "v2026.12.18.02"
+__version__ = "v2026.12.23.01"
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gitignore')):
     __version__ = "dev"
 # ----------------------
@@ -89,16 +90,7 @@ class Config:
     # with this application rather than an upstream release tag.
     FFMPEG_MIN_BUILD_DATE = "20260712"
     
-    _yt_dlp_path = shutil.which('yt-dlp')
-    _yt_dlp_dir = os.path.dirname(_yt_dlp_path) if _yt_dlp_path else None
-    
-    # Try to find ffmpeg/ffprobe next to yt-dlp first. Missing files are
-    # repaired at startup through self_update.py; do not fall back to PATH.
-    FFMPEG_BINARY = (
-        os.path.join(_yt_dlp_dir, "yt-dlp-ffmpeg.exe")
-        if _yt_dlp_dir and os.path.isfile(os.path.join(_yt_dlp_dir, "yt-dlp-ffmpeg.exe"))
-        else None
-    )
+    FFMPEG_BINARY: Optional[str] = None
     @classmethod
     def get_ffmpeg_paths(cls) -> Dict[str, str]:
         """Return the portable FFmpeg and FFprobe locations next to yt-dlp."""
@@ -169,6 +161,12 @@ class Config:
     _APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
     META_DIR = os.path.join(_APP_DIR, 'meta')
     EXECUTABLE = 'yt-dlp'
+    YT_DLP_PATH_ENV = 'YTDL_YT_DLP_PATH'
+    _PIP_YT_DLP_WRAPPER_RE = re.compile(
+        r'(?:from\s+yt_dlp(?:\.\w+)?\s+import|import\s+yt_dlp\b|'
+        r'load_entry_point\s*\(\s*[\'"]yt[-_]dlp|'
+        r'distribution\s*\(\s*[\'"]yt[-_]dlp)'
+    )
     CONCURRENT_FRAGMENTS = "8"  # String: passed directly as CLI args to yt-dlp
     LIVE_CONCURRENT_FRAGMENTS = "4"  # String: passed directly as CLI args to yt-dlp for livestreams
     LIVE_FRAGMENT_RETRIES = "10"  # Bounded retries so ended livestreams finish cleanly
@@ -296,10 +294,220 @@ class Config:
         """Check if a URL points to a playlist or channel."""
         return Config._youtube_url_kind(url) in {"playlist", "channel"}
 
+    @staticmethod
+    def _clean_env_path(value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+            cleaned = cleaned[1:-1].strip()
+        return cleaned or None
+
+    @staticmethod
+    def _executable_candidate_names(executable: str) -> List[str]:
+        if os.name == "nt":
+            raw_pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+            pathext = [ext.strip() for ext in raw_pathext.split(os.pathsep) if ext.strip()]
+            if not pathext:
+                pathext = [".COM", ".EXE", ".BAT", ".CMD"]
+            lower_exec = executable.lower()
+            if any(lower_exec.endswith(ext.lower()) for ext in pathext):
+                return [executable]
+            return [executable + ext for ext in pathext]
+        return [executable]
+
+    @staticmethod
+    def _is_runnable_file(path: str) -> bool:
+        if not path or not os.path.isfile(path):
+            return False
+        if os.name == "nt":
+            return True
+        return os.access(path, os.X_OK)
+
+    @classmethod
+    def _iter_executables_in_dir(cls, executable: str, directory: str) -> List[str]:
+        cleaned_dir = directory.strip().strip('"')
+        if not cleaned_dir or not os.path.isdir(cleaned_dir):
+            return []
+        found = []
+        for name in cls._executable_candidate_names(executable):
+            candidate = os.path.abspath(os.path.join(cleaned_dir, name))
+            if cls._is_runnable_file(candidate):
+                found.append(candidate)
+        return found
+
+    @classmethod
+    def is_pip_yt_dlp_executable(cls, path: str) -> bool:
+        """Detect pip/package Python launchers using positive evidence only."""
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            real_path = os.path.realpath(path)
+            file_size = os.path.getsize(real_path)
+        except OSError:
+            return False
+
+        stem, ext = os.path.splitext(real_path)
+        ext_lower = ext.lower()
+
+        # 1. Legacy setuptools/conda Windows .exe paired with a -script.py file.
+        if ext_lower == ".exe":
+            sibling_script = f"{stem}-script.py"
+            if os.path.isfile(sibling_script):
+                try:
+                    with open(sibling_script, "r", encoding="utf-8", errors="replace") as stream:
+                        script_text = stream.read(16384)
+                    if cls._PIP_YT_DLP_WRAPPER_RE.search(script_text):
+                        return True
+                except OSError:
+                    pass
+
+        # 2. Windows .bat/.cmd wrappers (e.g. python -m yt_dlp, pyenv exec).
+        if ext_lower in {".bat", ".cmd"}:
+            if file_size > 16384:
+                return False
+            try:
+                with open(real_path, "r", encoding="utf-8", errors="replace") as stream:
+                    text = stream.read(16384).lower()
+            except OSError:
+                return False
+            if re.search(r'\bpython(?:\d+(?:\.\d+)*)?(?:\.exe)?\b[^\r\n]*\s-m\s+yt_dlp\b', text):
+                return True
+            if "yt-dlp-script.py" in text:
+                return True
+            if "pyenv" in text and "exec" in text:
+                return True
+            return False
+
+        # 3. ZIP-appended launcher (distlib/pip) vs standalone yt-dlp zipapp.
+        if file_size <= 8 * 1024 * 1024:
+            try:
+                with zipfile.ZipFile(real_path, "r") as archive:
+                    names = archive.namelist()
+                    if any(
+                        name in {"yt_dlp/__init__.py", "yt_dlp/version.py"}
+                        or name.startswith("yt_dlp/")
+                        for name in names
+                    ):
+                        return False
+                    if "__main__.py" in names:
+                        main_text = archive.read("__main__.py")[:16384].decode(
+                            "utf-8", errors="replace"
+                        )
+                        if cls._PIP_YT_DLP_WRAPPER_RE.search(main_text):
+                            return True
+            except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+                pass
+
+        # 4. Unix/POSIX Python shebang scripts, including #!/bin/sh polyglots.
+        if file_size <= 65536:
+            try:
+                with open(real_path, "rb") as stream:
+                    raw = stream.read(65536)
+            except OSError:
+                raw = b""
+            if raw.startswith(b"#!") and b"\x00" not in raw:
+                text = raw.decode("utf-8", errors="replace")
+                first_line = text.splitlines()[0].lower() if text else ""
+                if (
+                    "python" in first_line
+                    or "pypy" in first_line
+                    or "exec" in text[:512].lower()
+                ) and cls._PIP_YT_DLP_WRAPPER_RE.search(text):
+                    return True
+                return False
+
+        # 5. Windows non-ZIP PE trampoline (e.g. uv console script launcher).
+        if ext_lower == ".exe" and file_size <= 2 * 1024 * 1024:
+            if os.path.isdir(os.path.join(os.path.dirname(real_path), "_internal")):
+                return False
+            try:
+                with open(real_path, "rb") as stream:
+                    raw = stream.read()
+            except OSError:
+                return False
+            if raw.startswith(b"MZ") and b"MEI\x0c\x0b\x0a\x0b\x0e" not in raw:
+                if raw.endswith(b"UVUV"):
+                    return True
+                tail_text = raw[-65536:].decode("utf-8", errors="replace")
+                if cls._PIP_YT_DLP_WRAPPER_RE.search(tail_text):
+                    return True
+
+        return False
+
+    @classmethod
+    def _list_yt_dlp_candidates_for(cls, command: str) -> List[str]:
+        search_dirs = [cls._APP_DIR] + os.environ.get("PATH", "").split(os.pathsep)
+        candidates: List[str] = []
+        seen_abs = set()
+        seen_real = set()
+        for directory in search_dirs:
+            for candidate in cls._iter_executables_in_dir(command, directory):
+                abs_key = os.path.normcase(os.path.abspath(candidate))
+                real_key = os.path.normcase(os.path.realpath(candidate))
+                if abs_key in seen_abs or real_key in seen_real:
+                    continue
+                seen_abs.add(abs_key)
+                seen_real.add(real_key)
+                candidates.append(candidate)
+        return candidates
+
+    @classmethod
+    def _select_yt_dlp_candidate(cls, candidates: List[str]) -> Optional[str]:
+        if not candidates:
+            return None
+        for candidate in candidates:
+            if not cls.is_pip_yt_dlp_executable(candidate):
+                return candidate
+        return candidates[0]
+
+    @classmethod
+    def _resolve_explicit_yt_dlp(cls, target: str) -> Tuple[Optional[str], str]:
+        if os.path.isdir(target):
+            candidates = cls._iter_executables_in_dir(cls.EXECUTABLE, target)
+            selected = cls._select_yt_dlp_candidate(candidates)
+            if selected:
+                return selected, selected
+            default_name = (
+                cls.EXECUTABLE
+                if (os.name != "nt" or os.path.splitext(cls.EXECUTABLE)[1])
+                else f"{cls.EXECUTABLE}.exe"
+            )
+            return None, os.path.abspath(os.path.join(target, default_name))
+        if os.path.dirname(target):
+            abs_target = os.path.abspath(target)
+            if cls._is_runnable_file(abs_target):
+                return abs_target, abs_target
+            return None, abs_target
+        selected = cls._select_yt_dlp_candidate(cls._list_yt_dlp_candidates_for(target))
+        if selected:
+            return selected, selected
+        return None, target
+
+    @classmethod
+    def resolve_yt_dlp_executable(cls) -> Optional[str]:
+        """Return the resolved yt-dlp executable path, preferring standalone binaries."""
+        override = cls._clean_env_path(os.environ.get(cls.YT_DLP_PATH_ENV))
+        if override:
+            return cls._resolve_explicit_yt_dlp(override)[0]
+        if os.path.dirname(cls.EXECUTABLE):
+            return cls._resolve_explicit_yt_dlp(cls.EXECUTABLE)[0]
+        return cls._select_yt_dlp_candidate(cls._list_yt_dlp_candidates_for(cls.EXECUTABLE))
+
+    @classmethod
+    def get_yt_dlp_executable(cls) -> str:
+        """Return the yt-dlp executable path or command string to invoke."""
+        override = cls._clean_env_path(os.environ.get(cls.YT_DLP_PATH_ENV))
+        if override:
+            return cls._resolve_explicit_yt_dlp(override)[1]
+        if os.path.dirname(cls.EXECUTABLE):
+            return cls._resolve_explicit_yt_dlp(cls.EXECUTABLE)[1]
+        return cls._select_yt_dlp_candidate(cls._list_yt_dlp_candidates_for(cls.EXECUTABLE)) or cls.EXECUTABLE
+
     @classmethod
     def get_yt_dlp_dir(cls) -> str:
         """Return the directory that owns the portable yt-dlp dependencies."""
-        yt_dlp_path = shutil.which(cls.EXECUTABLE)
+        yt_dlp_path = cls.resolve_yt_dlp_executable()
         if yt_dlp_path:
             return os.path.dirname(os.path.abspath(yt_dlp_path))
         return cls._APP_DIR
@@ -367,6 +575,8 @@ class Config:
         if not ready:
             return [], reason
         return ["--js-runtimes", f"deno:{cls.get_deno_path()}"], "ready"
+
+Config.refresh_ffmpeg_binaries()
 
 class YTDLError(Exception):
     """Base class for YTDL exceptions."""
@@ -1376,7 +1586,7 @@ class Video:
             logging.warning("No preferred codec pair found; falling back to yt-dlp format sorting.")
 
         args = [
-            Config.EXECUTABLE,
+            Config.get_yt_dlp_executable(),
             *format_args,
         ]
         if is_live_mode:
@@ -1718,7 +1928,7 @@ class YTDLManager:
                 os.makedirs(Config.META_DIR)
             
             args = [
-                Config.EXECUTABLE,
+                Config.get_yt_dlp_executable(),
                 '--no-download',
                 '--no-write-playlist-metafiles', '-o',
                 os.path.join(Config.META_DIR, hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]
@@ -1830,7 +2040,7 @@ class YTDLManager:
         temp_parent = meta_parent if meta_parent and os.path.isdir(meta_parent) else None
         with tempfile.TemporaryDirectory(prefix='.probe-', dir=temp_parent) as probe_dir:
             args = [
-                Config.EXECUTABLE,
+                Config.get_yt_dlp_executable(),
                 '--no-download',
                 '--no-write-playlist-metafiles',
                 '--no-playlist',
@@ -2357,13 +2567,24 @@ class YTDLManager:
     @staticmethod
     def update_yt_dlp(cancel_event=None):
         """Checks for yt-dlp updates (dynamic nightly check)."""
+        executable = None
         try:
             YTDLManager._check_maintenance_cancelled(cancel_event)
+            executable = Config.get_yt_dlp_executable()
+            if Config.is_pip_yt_dlp_executable(executable):
+                logging.warning(
+                    "Skipping yt-dlp self-update because only a pip-installed yt-dlp was found (%s). "
+                    "Place a standalone yt-dlp binary in %s or on PATH, or set %s to update the binary.",
+                    executable,
+                    Config._APP_DIR,
+                    Config.YT_DLP_PATH_ENV,
+                )
+                return
             channel = Config.YT_DLP_VERSION_CHANNEL
-            logging.info(f"Checking for yt-dlp updates ({channel})...")
+            logging.info(f"Checking for yt-dlp updates ({channel}) using {executable}...")
             # We use --update-to [channel] which automatically checks if a newer version is available
             result = subprocess.run(
-                [Config.EXECUTABLE, '--update-to', channel],
+                [executable, '--update-to', channel],
                 check=False,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -2376,15 +2597,25 @@ class YTDLManager:
             YTDLManager._check_maintenance_cancelled(cancel_event)
             if result.returncode != 0:
                 output = (result.stdout or "").strip()
-                logging.error(
-                    "Failed to check/update yt-dlp (exit code %s).%s",
-                    result.returncode,
-                    f"\n{output[-2000:]}" if output else "",
-                )
+                if "installed yt-dlp with pip" in output.lower():
+                    logging.warning(
+                        "Skipping yt-dlp self-update because %s is managed by pip. "
+                        "Place a standalone yt-dlp binary in %s or on PATH, or set %s to update the binary.",
+                        executable,
+                        Config._APP_DIR,
+                        Config.YT_DLP_PATH_ENV,
+                    )
+                else:
+                    logging.error(
+                        "Failed to check/update yt-dlp (%s, exit code %s).%s",
+                        executable,
+                        result.returncode,
+                        f"\n{output[-2000:]}" if output else "",
+                    )
         except InterruptedError:
             raise
         except FileNotFoundError:
-            logging.warning("Executable not found for yt-dlp update: %s", Config.EXECUTABLE)
+            logging.warning("Executable not found for yt-dlp update: %s", executable or Config.EXECUTABLE)
         except Exception as e:
             logging.error(f"Failed to check/update yt-dlp: {e}")
 
