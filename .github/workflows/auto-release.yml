@@ -19,17 +19,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
 env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  validate:
-    name: "Validate (${{ matrix.os }})"
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+  preflight:
+    name: "Preflight"
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -43,22 +43,7 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: "Install test dependencies"
-        run: python -B -m pip install requests pyperclip
-
-      - name: "Check syntax without bytecode files"
-        shell: bash
-        run: |
-          python -B - <<'PY'
-          from pathlib import Path
-
-          paths = sorted(Path('.').glob('*.py')) + sorted(Path('tests').rglob('*.py'))
-          for path in paths:
-              compile(path.read_bytes(), str(path), 'exec')
-          print(f'Syntax checked {len(paths)} Python files.')
-          PY
-
-      - name: "Check release version"
+      - name: "Syntax and version check"
         id: version
         shell: bash
         env:
@@ -71,6 +56,11 @@ jobs:
           import re
           from datetime import datetime
           from pathlib import Path
+
+          paths = sorted(Path('.').glob('*.py')) + sorted(Path('tests').rglob('*.py'))
+          for path in paths:
+              compile(path.read_bytes(), str(path), 'exec')
+          print(f'Syntax checked {len(paths)} Python files.')
 
           tree = ast.parse(Path('YTDL.py').read_bytes(), filename='YTDL.py')
           versions = [
@@ -106,12 +96,34 @@ jobs:
           print(f'Validated source version: {version}')
           PY
 
+  test:
+    name: "Test (${{ matrix.os }})"
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: "Set up Python"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: "Install test dependencies"
+        run: python -B -m pip install --no-compile requests pyperclip
+
       - name: "Run regression tests"
         run: python -B -m unittest discover -s tests -v
 
   auto-release:
     name: "Auto Release"
-    needs: validate
+    needs: [preflight, test]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     runs-on: "ubuntu-latest"
 
@@ -126,20 +138,20 @@ jobs:
 
       - name: "Package Source Code"
         env:
-          VERSION: ${{ needs.validate.outputs.version }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           zip "YTDL.${VERSION}.zip" YTDL.py YTDL_mul.py
 
       - name: "Prepare release notes"
         env:
-          VERSION: ${{ needs.validate.outputs.version }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           printf '點開 `Assets` 並下載 `YTDL.%s.zip`（原始碼）。\n' "$VERSION" > release_notes.md
 
       - name: "Create Release"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.validate.outputs.version }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         shell: bash
         run: |
           gh release create "$VERSION" \

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from collections import deque
 
 # --- App Versioning ---
-__version__ = "v2026.12.23.01"
+__version__ = "v2026.12.23.02"
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gitignore')):
     __version__ = "dev"
 # ----------------------
@@ -307,11 +307,13 @@ class Config:
     def _executable_candidate_names(executable: str) -> List[str]:
         if os.name == "nt":
             raw_pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-            pathext = [ext.strip() for ext in raw_pathext.split(os.pathsep) if ext.strip()]
+            pathext = list(dict.fromkeys(
+                ext.strip().lower() for ext in raw_pathext.split(";") if ext.strip()
+            ))
             if not pathext:
-                pathext = [".COM", ".EXE", ".BAT", ".CMD"]
+                pathext = [".com", ".exe", ".bat", ".cmd"]
             lower_exec = executable.lower()
-            if any(lower_exec.endswith(ext.lower()) for ext in pathext):
+            if any(lower_exec.endswith(ext) for ext in pathext):
                 return [executable]
             return [executable + ext for ext in pathext]
         return [executable]

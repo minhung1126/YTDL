@@ -1,6 +1,8 @@
 import sys
 sys.dont_write_bytecode = True
 import unittest
+import contextlib
+import importlib.util
 import io
 import json
 import logging
@@ -835,12 +837,15 @@ class ProcessAndProductionTests(unittest.TestCase):
 
     def test_production_entry_imports_never_create_bytecode(self):
         source_dir = Path(YTDL.__file__).parent
+        entry_scripts = ['YTDL.py', 'self_update.py']
+        if importlib.util.find_spec('tkinter') is not None:
+            entry_scripts.insert(1, 'YTDL_mul.py')
         with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
             for name in ['YTDL.py', 'YTDL_mul.py', 'self_update.py']:
                 shutil.copy2(source_dir / name, Path(temp) / name)
             env = {key: value for key, value in os.environ.items()
                    if key not in {'PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX'}}
-            for name in ['YTDL.py', 'YTDL_mul.py', 'self_update.py']:
+            for name in entry_scripts:
                 # Execute each entry in an ordinary interpreter, with no -B or inherited flag.
                 code = "import runpy; runpy.run_path(" + repr(name) + ",run_name='production_probe')"
                 result = subprocess.run([sys.executable, '-c', code], cwd=temp, env=env,
@@ -886,6 +891,8 @@ class ProcessAndProductionTests(unittest.TestCase):
 class GuiLifecycleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if importlib.util.find_spec('tkinter') is None:
+            raise unittest.SkipTest("tkinter is not installed")
         import YTDL_mul
         cls.gui = YTDL_mul
 
@@ -1354,6 +1361,16 @@ class ErrorReportingTests(unittest.TestCase):
 
 
 class YtDlpExecutableResolutionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR'))
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.app_dir = self.root / 'app'
+        self.app_dir.mkdir()
+        self.pip_dir = self.root / 'pip_bin'
+        self.standalone_dir = self.root / 'standalone_bin'
+        self.exec_name = 'yt-dlp.exe' if os.name == 'nt' else 'yt-dlp'
+
     @staticmethod
     def _zip_bytes(entries):
         buffer = io.BytesIO()
@@ -1362,17 +1379,26 @@ class YtDlpExecutableResolutionTests(unittest.TestCase):
                 archive.writestr(name, content)
         return buffer.getvalue()
 
-    @staticmethod
-    def _write_executable(path: Path, data: bytes) -> Path:
+    def _write_exec(self, rel_path, data: bytes) -> Path:
+        path = self.root / rel_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         if os.name != 'nt':
             path.chmod(0o755)
         return path
 
-    @staticmethod
-    def _exec_name() -> str:
-        return 'yt-dlp.exe' if os.name == 'nt' else 'yt-dlp'
+    def _assert_same_path(self, actual, expected):
+        self.assertEqual(
+            os.path.normcase(os.path.abspath(str(actual))),
+            os.path.normcase(os.path.abspath(str(expected))),
+        )
+
+    @contextlib.contextmanager
+    def _env(self, *, path='', app_dir=None, override=''):
+        with mock.patch.object(Config, '_APP_DIR', str(app_dir or self.app_dir)), \
+                mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
+                mock.patch.dict(os.environ, {'PATH': path, Config.YT_DLP_PATH_ENV: override}):
+            yield
 
     def _make_pip_wrapper_bytes(self) -> bytes:
         if os.name == 'nt':
@@ -1386,43 +1412,51 @@ class YtDlpExecutableResolutionTests(unittest.TestCase):
             return b'MZ' + b'\x00' * 128 + b'MEI\x0c\x0b\x0a\x0b\x0e' + b'\x00' * 64
         return b'\x7fELF' + b'\x00' * 128
 
-    def test_is_pip_yt_dlp_executable_detects_wrappers_and_preserves_standalone(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
-            root = Path(temp)
+    def test_executable_candidate_names_normalizes_windows_pathext_case(self):
+        with mock.patch.object(YTDL.os, 'name', 'nt'), \
+                mock.patch.dict(os.environ, {'PATHEXT': '.COM;.EXE;.BAT;.CMD'}):
+            self.assertEqual(
+                Config._executable_candidate_names('yt-dlp'),
+                ['yt-dlp.com', 'yt-dlp.exe', 'yt-dlp.bat', 'yt-dlp.cmd'],
+            )
+            self.assertEqual(Config._executable_candidate_names('yt-dlp.exe'), ['yt-dlp.exe'])
 
-            distlib_exe = self._write_executable(
-                root / 'distlib' / 'yt-dlp.exe',
+    def test_is_pip_yt_dlp_executable_detects_wrappers_and_preserves_standalone(self):
+        cases = [
+            (
+                'distlib_exe',
+                'distlib/yt-dlp.exe',
                 b'MZ' + b'\x00' * 64 + b'#!python.exe\r\n' + self._zip_bytes([
                     ('__main__.py', 'import sys\nfrom yt_dlp import main\nsys.exit(main())\n'),
                 ]),
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(distlib_exe)))
-
-            legacy_exe = self._write_executable(root / 'legacy' / 'yt-dlp.exe', b'MZ' + b'\x00' * 64)
-            (root / 'legacy' / 'yt-dlp-script.py').write_text(
-                'from yt_dlp import main\nmain()\n', encoding='utf-8'
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(legacy_exe)))
-
-            uv_magic_exe = self._write_executable(
-                root / 'uv_magic' / 'yt-dlp.exe', b'MZ' + b'\x00' * 64 + b'UVUV'
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(uv_magic_exe)))
-
-            uv_tail_exe = self._write_executable(
-                root / 'uv_tail' / 'yt-dlp.exe',
+                {},
+                True,
+            ),
+            (
+                'legacy_script_exe',
+                'legacy/yt-dlp.exe',
+                b'MZ' + b'\x00' * 64,
+                {'legacy/yt-dlp-script.py': b'from yt_dlp import main\nmain()\n'},
+                True,
+            ),
+            ('uv_magic_exe', 'uv_magic/yt-dlp.exe', b'MZ' + b'\x00' * 64 + b'UVUV', {}, True),
+            (
+                'uv_tail_exe',
+                'uv_tail/yt-dlp.exe',
                 b'MZ' + b'\x00' * 64 + b'from yt_dlp import main\n',
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(uv_tail_exe)))
-
-            unix_pip = self._write_executable(
-                root / 'unix_pip' / 'yt-dlp',
+                {},
+                True,
+            ),
+            (
+                'unix_pip',
+                'unix_pip/yt-dlp',
                 b'#!/usr/bin/env python3\nimport sys\nfrom yt_dlp import main\nsys.exit(main())\n',
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(unix_pip)))
-
-            polyglot_pip = self._write_executable(
-                root / 'polyglot' / 'yt-dlp',
+                {},
+                True,
+            ),
+            (
+                'polyglot_pip',
+                'polyglot/yt-dlp',
                 (
                     b'#!/bin/sh\n'
                     b"'''exec' '/opt/long path/python3' \"$0\" \"$@\"\n"
@@ -1430,181 +1464,149 @@ class YtDlpExecutableResolutionTests(unittest.TestCase):
                     b'from yt_dlp import main\n'
                     b'main()\n'
                 ),
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(polyglot_pip)))
-
-            bat_pip = self._write_executable(
-                root / 'bat_pip' / 'yt-dlp.cmd',
-                b'@echo off\r\npython.exe -m yt_dlp %*\r\n',
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(bat_pip)))
-
-            bat_pyenv = self._write_executable(
-                root / 'bat_pyenv' / 'yt-dlp.bat',
-                b'@echo off\r\npyenv exec yt-dlp %*\r\n',
-            )
-            self.assertTrue(Config.is_pip_yt_dlp_executable(str(bat_pyenv)))
-
-            bat_custom = self._write_executable(
-                root / 'bat_custom' / 'yt-dlp.cmd',
-                b'@echo off\r\n"C:\\Tools\\yt-dlp.exe" %*\r\n',
-            )
-            self.assertFalse(Config.is_pip_yt_dlp_executable(str(bat_custom)))
-
-            standalone_pe = self._write_executable(
-                root / 'standalone' / 'yt-dlp.exe',
+                {},
+                True,
+            ),
+            ('bat_pip', 'bat_pip/yt-dlp.cmd', b'@echo off\r\npython.exe -m yt_dlp %*\r\n', {}, True),
+            ('bat_pyenv', 'bat_pyenv/yt-dlp.bat', b'@echo off\r\npyenv exec yt-dlp %*\r\n', {}, True),
+            ('bat_custom', 'bat_custom/yt-dlp.cmd', b'@echo off\r\n"C:\\Tools\\yt-dlp.exe" %*\r\n', {}, False),
+            (
+                'standalone_pe',
+                'standalone/yt-dlp.exe',
                 b'MZ' + b'\x00' * 64 + b'MEI\x0c\x0b\x0a\x0b\x0e' + b'\x00' * 64,
-            )
-            self.assertFalse(Config.is_pip_yt_dlp_executable(str(standalone_pe)))
-
-            onedir_exe = self._write_executable(
-                root / 'onedir' / 'yt-dlp.exe',
+                {},
+                False,
+            ),
+            (
+                'onedir_exe',
+                'onedir/yt-dlp.exe',
                 b'MZ' + b'\x00' * 64 + b'from yt_dlp import main\n',
-            )
-            (root / 'onedir' / '_internal').mkdir()
-            self.assertFalse(Config.is_pip_yt_dlp_executable(str(onedir_exe)))
-
-            standalone_zipapp = self._write_executable(
-                root / 'zipapp' / 'yt-dlp',
+                {'onedir/_internal': None},
+                False,
+            ),
+            (
+                'standalone_zipapp',
+                'zipapp/yt-dlp',
                 b'#!/usr/bin/env python3\n' + self._zip_bytes([
                     ('__main__.py', 'import yt_dlp\nyt_dlp.main()\n'),
                     ('yt_dlp/__init__.py', 'def main(): pass\n'),
                     ('yt_dlp/version.py', '__version__ = "2026.12.01"\n'),
                 ]),
-            )
-            self.assertFalse(Config.is_pip_yt_dlp_executable(str(standalone_zipapp)))
+                {},
+                False,
+            ),
+        ]
+        for label, rel_path, content, extras, expected in cases:
+            with self.subTest(case=label):
+                target = self._write_exec(rel_path, content)
+                for extra_rel, extra_data in extras.items():
+                    extra_path = self.root / extra_rel
+                    if extra_data is None:
+                        extra_path.mkdir(parents=True, exist_ok=True)
+                    else:
+                        extra_path.write_bytes(extra_data)
+                self.assertIs(Config.is_pip_yt_dlp_executable(str(target)), expected)
 
     def test_resolution_prefers_standalone_over_pip_and_honors_overrides(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
-            root = Path(temp)
-            app_dir = root / 'app'
-            app_dir.mkdir()
-            pip_dir = root / 'pip_bin'
-            standalone_dir = root / 'standalone_bin'
-            override_dir = root / 'override_bin'
-            exec_name = self._exec_name()
+        pip_bin = self._write_exec(Path('pip_bin') / self.exec_name, self._make_pip_wrapper_bytes())
+        standalone_bin = self._write_exec(
+            Path('standalone_bin') / self.exec_name, self._make_standalone_bytes()
+        )
+        override_dir = self.root / 'override_bin'
+        override_bin = self._write_exec(Path('override_bin') / self.exec_name, self._make_standalone_bytes())
+        path_value = os.pathsep.join([str(self.pip_dir), str(self.standalone_dir)])
 
-            pip_bin = self._write_executable(pip_dir / exec_name, self._make_pip_wrapper_bytes())
-            standalone_bin = self._write_executable(standalone_dir / exec_name, self._make_standalone_bytes())
-            override_bin = self._write_executable(override_dir / exec_name, self._make_standalone_bytes())
-            path_value = os.pathsep.join([str(pip_dir), str(standalone_dir)])
+        with self._env(path=path_value):
+            self._assert_same_path(Config.resolve_yt_dlp_executable(), standalone_bin)
+            self._assert_same_path(Config.get_yt_dlp_executable(), standalone_bin)
+            self._assert_same_path(Config.get_yt_dlp_dir(), self.standalone_dir)
 
-            with mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': path_value, Config.YT_DLP_PATH_ENV: ''}):
-                self.assertEqual(Config.resolve_yt_dlp_executable(), str(standalone_bin))
-                self.assertEqual(Config.get_yt_dlp_executable(), str(standalone_bin))
-                self.assertEqual(Config.get_yt_dlp_dir(), str(standalone_dir))
+        app_standalone = self._write_exec(Path('app') / self.exec_name, self._make_standalone_bytes())
+        with self._env(path=str(self.pip_dir)):
+            self._assert_same_path(Config.resolve_yt_dlp_executable(), app_standalone)
+            self._assert_same_path(Config.get_yt_dlp_dir(), self.app_dir)
 
-            app_standalone = self._write_executable(app_dir / exec_name, self._make_standalone_bytes())
-            with mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': str(pip_dir), Config.YT_DLP_PATH_ENV: ''}):
-                self.assertEqual(Config.resolve_yt_dlp_executable(), str(app_standalone))
-                self.assertEqual(Config.get_yt_dlp_dir(), str(app_dir))
+        for env_value in [str(override_bin), f'"{override_bin}"', str(override_dir)]:
+            with self.subTest(env_value=env_value), self._env(path=path_value, override=env_value):
+                self._assert_same_path(Config.resolve_yt_dlp_executable(), override_bin)
+                self._assert_same_path(Config.get_yt_dlp_executable(), override_bin)
+                self._assert_same_path(Config.get_yt_dlp_dir(), override_dir)
 
-            for env_value in [str(override_bin), f'"{override_bin}"', str(override_dir)]:
-                with self.subTest(env_value=env_value), \
-                        mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                        mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                        mock.patch.dict(os.environ, {'PATH': path_value, Config.YT_DLP_PATH_ENV: env_value}):
-                    self.assertEqual(Config.resolve_yt_dlp_executable(), str(override_bin))
-                    self.assertEqual(Config.get_yt_dlp_executable(), str(override_bin))
-                    self.assertEqual(Config.get_yt_dlp_dir(), str(override_dir))
+        missing_path = self.root / 'missing_dir' / self.exec_name
+        with self._env(path=path_value, override=str(missing_path)):
+            self.assertIsNone(Config.resolve_yt_dlp_executable())
+            self._assert_same_path(Config.get_yt_dlp_executable(), missing_path)
+            self._assert_same_path(Config.get_yt_dlp_dir(), self.app_dir)
 
-            missing_path = root / 'missing_dir' / exec_name
-            with mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': path_value, Config.YT_DLP_PATH_ENV: str(missing_path)}):
-                self.assertIsNone(Config.resolve_yt_dlp_executable())
-                self.assertEqual(Config.get_yt_dlp_executable(), str(missing_path))
-                self.assertEqual(Config.get_yt_dlp_dir(), str(app_dir))
-
-            empty_app = root / 'empty_app'
-            empty_app.mkdir()
-            with mock.patch.object(Config, '_APP_DIR', str(empty_app)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': str(pip_dir), Config.YT_DLP_PATH_ENV: ''}):
-                self.assertEqual(Config.resolve_yt_dlp_executable(), str(pip_bin))
-                self.assertEqual(Config.get_yt_dlp_executable(), str(pip_bin))
+        empty_app = self.root / 'empty_app'
+        empty_app.mkdir()
+        with self._env(path=str(self.pip_dir), app_dir=empty_app):
+            self._assert_same_path(Config.resolve_yt_dlp_executable(), pip_bin)
+            self._assert_same_path(Config.get_yt_dlp_executable(), pip_bin)
 
     def test_update_and_invocations_target_standalone_and_never_touch_pip(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get('YTDL_TEST_TMPDIR')) as temp:
-            root = Path(temp)
-            app_dir = root / 'app'
-            app_dir.mkdir()
-            pip_dir = root / 'pip_bin'
-            standalone_dir = root / 'standalone_bin'
-            exec_name = self._exec_name()
+        self._write_exec(Path('pip_bin') / self.exec_name, self._make_pip_wrapper_bytes())
+        standalone_bin = self._write_exec(
+            Path('standalone_bin') / self.exec_name, self._make_standalone_bytes()
+        )
+        path_value = os.pathsep.join([str(self.pip_dir), str(self.standalone_dir)])
+        meta_dir = self.root / 'meta'
 
-            self._write_executable(pip_dir / exec_name, self._make_pip_wrapper_bytes())
-            standalone_bin = self._write_executable(standalone_dir / exec_name, self._make_standalone_bytes())
-            path_value = os.pathsep.join([str(pip_dir), str(standalone_dir)])
+        with self._env(path=path_value):
+            with mock.patch.object(
+                YTDL.subprocess, 'run',
+                return_value=subprocess.CompletedProcess([], 0, stdout='up to date', stderr=''),
+            ) as run_update:
+                YTDLManager.update_yt_dlp()
+            update_cmd = run_update.call_args.args[0]
+            self._assert_same_path(update_cmd[0], standalone_bin)
+            self.assertEqual(update_cmd[1:], ['--update-to', Config.YT_DLP_VERSION_CHANNEL])
 
-            with mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': path_value, Config.YT_DLP_PATH_ENV: ''}):
-                with mock.patch.object(
+            with mock.patch.object(Config, 'META_DIR', str(meta_dir)), \
+                    mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                    mock.patch.object(SubprocessRunner, 'run', return_value=(0, '')) as run_meta:
+                ok, err = YTDLManager.dl_meta_from_url('https://www.youtube.com/watch?v=abc123')
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self._assert_same_path(run_meta.call_args.args[0][0], standalone_bin)
+
+            meta_path = meta_dir / 'video.json'
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_path.write_text(json.dumps({
+                'id': 'abc123',
+                'title': 'Sample',
+                'webpage_url': 'https://www.youtube.com/watch?v=abc123',
+            }), encoding='utf-8')
+            video = Video(str(meta_path))
+            with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')):
+                self._assert_same_path(video.get_download_args()[0], standalone_bin)
+
+            with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
+                    mock.patch.object(SubprocessRunner, 'run', return_value=(0, '')) as run_probe:
+                YTDLManager._probe_video_metadata(video)
+            self._assert_same_path(run_probe.call_args.args[0][0], standalone_bin)
+
+        with self._env(path=str(self.pip_dir)), \
+                mock.patch.object(YTDL.subprocess, 'run') as run_update, \
+                mock.patch.object(logging, 'warning') as warn:
+            YTDLManager.update_yt_dlp()
+        run_update.assert_not_called()
+        warn.assert_called_once()
+        self.assertIn('pip', warn.call_args.args[0].lower())
+
+        with self._env(path=str(self.standalone_dir)), \
+                mock.patch.object(
                     YTDL.subprocess, 'run',
-                    return_value=subprocess.CompletedProcess([], 0, stdout='up to date', stderr=''),
-                ) as run_update:
-                    YTDLManager.update_yt_dlp()
-                self.assertEqual(
-                    run_update.call_args.args[0],
-                    [str(standalone_bin), '--update-to', Config.YT_DLP_VERSION_CHANNEL],
-                )
-
-                meta_dir = root / 'meta'
-                with mock.patch.object(Config, 'META_DIR', str(meta_dir)), \
-                        mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
-                        mock.patch.object(SubprocessRunner, 'run', return_value=(0, '')) as run_meta:
-                    ok, err = YTDLManager.dl_meta_from_url('https://www.youtube.com/watch?v=abc123')
-                self.assertTrue(ok)
-                self.assertIsNone(err)
-                self.assertEqual(run_meta.call_args.args[0][0], str(standalone_bin))
-
-                meta_path = meta_dir / 'video.json'
-                meta_path.parent.mkdir(parents=True, exist_ok=True)
-                meta_path.write_text(json.dumps({
-                    'id': 'abc123',
-                    'title': 'Sample',
-                    'webpage_url': 'https://www.youtube.com/watch?v=abc123',
-                }), encoding='utf-8')
-                video = Video(str(meta_path))
-                with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')):
-                    download_args = video.get_download_args()
-                self.assertEqual(download_args[0], str(standalone_bin))
-
-                with mock.patch.object(Config, 'get_youtube_js_runtime_args', return_value=([], 'offline')), \
-                        mock.patch.object(SubprocessRunner, 'run', return_value=(0, '')) as run_probe:
-                    YTDLManager._probe_video_metadata(video)
-                self.assertEqual(run_probe.call_args.args[0][0], str(standalone_bin))
-
-            with mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': str(pip_dir), Config.YT_DLP_PATH_ENV: ''}), \
-                    mock.patch.object(YTDL.subprocess, 'run') as run_update, \
-                    mock.patch.object(logging, 'warning') as warn:
-                YTDLManager.update_yt_dlp()
-            run_update.assert_not_called()
-            warn.assert_called_once()
-            self.assertIn('pip', warn.call_args.args[0].lower())
-
-            with mock.patch.object(Config, '_APP_DIR', str(app_dir)), \
-                    mock.patch.object(Config, 'EXECUTABLE', 'yt-dlp'), \
-                    mock.patch.dict(os.environ, {'PATH': str(standalone_dir), Config.YT_DLP_PATH_ENV: ''}), \
-                    mock.patch.object(
-                        YTDL.subprocess, 'run',
-                        return_value=subprocess.CompletedProcess(
-                            [], 100, stdout='ERROR: You installed yt-dlp with pip or using the wheel from PyPi', stderr=''
-                        ),
-                    ) as run_update, \
-                    mock.patch.object(logging, 'warning') as warn, \
-                    mock.patch.object(logging, 'error') as log_err:
-                YTDLManager.update_yt_dlp()
-            run_update.assert_called_once()
-            warn.assert_called_once()
-            log_err.assert_not_called()
+                    return_value=subprocess.CompletedProcess(
+                        [], 100, stdout='ERROR: You installed yt-dlp with pip or using the wheel from PyPi', stderr=''
+                    ),
+                ) as run_update, \
+                mock.patch.object(logging, 'warning') as warn, \
+                mock.patch.object(logging, 'error') as log_err:
+            YTDLManager.update_yt_dlp()
+        run_update.assert_called_once()
+        warn.assert_called_once()
+        log_err.assert_not_called()
 
 
 if __name__ == "__main__":
